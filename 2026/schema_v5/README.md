@@ -13,6 +13,38 @@ v5 — это [v4](../schema_v4/README.md), суженная до одного �
 | [tools/build-sse-schema.js](tools/build-sse-schema.js) | Собирает `mcp-response-sse.json` из `mcp-response.json` |
 | [tools/check-examples.py](tools/check-examples.py) | Прогоняет [examples](examples) через RapidJSON и python-jsonschema |
 
+## Чем эта папка отличается от других
+
+От v4 v5 отличается тем, что разрешает только `tools/call`, в `result` нет полей ответа `server/discover`, а в SSE из уведомлений проходит только `notifications/progress`. Остальные правила те же, что в v4.
+
+| | [schemas](../schemas/README.md) | [v2](../schema_v2/README.md) | [v3](../schema_v3/README.md) | [v4](../schema_v4/README.md) | **v5** |
+| --- | --- | --- | --- | --- | --- |
+| Суть | Строгая: значения профиля зашиты в схему | Мягкая: только наличие и типы общих полей | Security-режим: у каждого поля границы | v3 под RapidJSON, схема SSE-кадра, сверка с MCP 2026-07-28 | v4 только для `tools/call` |
+| Ключевые слова | draft-07 | draft-07 | draft-07 | draft-04 | draft-04 |
+| Неизвестные ключи | отклоняются | проходят | проходят, число и длина имени ограничены | как v3 | как v3 |
+| Схема SSE-кадра | нет | нет | нет | да: ответ, progress, логи, cancelled | да: ответ и progress |
+
+Как версии ведут себя на одних и тех же телах в RapidJSON — валидаторе SOWA. «+» — тело проходит, «−» — отклоняется.
+
+| | [schemas](../schemas/README.md) | [v2](../schema_v2/README.md) | [v3](../schema_v3/README.md) | [v4](../schema_v4/README.md) | **v5** |
+| --- | --- | --- | --- | --- | --- |
+| Запрос `tools/call` | + | + | + | + | + |
+| Запрос `server/discover` | + | + | + | + | − |
+| Без `clientInfo` | − | − | + | + | + |
+| Без `arguments` | − | + | + | + | + |
+| `jsonrpc: "1.0"` | − | +\* | +\* | − | − |
+| `protocolVersion: "2025-11-25"` | − | + | + | + | + |
+| `requestState` в `params` | − | + | + | + | + |
+| `name` длиной 1000 | − | + | +\* | − | − |
+| Ответ `result` + `error: null` | − | − | − | + | + |
+| `result` без `resultType` | − | − | − | + | + |
+| `content` с картинкой | − | + | + | + | + |
+| `structuredContent` — массив | + | + | − | + | + |
+| Ошибка с `id: null` | − | + | + | + | + |
+| Ошибка без `id` | − | − | − | + | + |
+
+\* По стандарту JSON Schema тело отклоняется, но RapidJSON игнорирует `const` и `if`/`then`, поэтому в SOWA оно проходит.
+
 ## Отличия от v4
 
 | | v4 | v5 |

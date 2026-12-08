@@ -10,6 +10,8 @@
 
 Пример схемы аргументов: [schemas/tool-arguments.example.json](schemas/tool-arguments.example.json).
 
+Сравнение всех вариантов — в README каждой папки, например [schemas/README.md](schemas/README.md).
+
 Вариант с мягкой проверкой только общих полей: [schema_v2](schema_v2/README.md).
 
 Security-режим, где у каждого объявленного поля есть явные границы: [schema_v3](schema_v3/README.md).
