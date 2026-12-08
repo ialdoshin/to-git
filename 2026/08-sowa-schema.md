@@ -10,11 +10,13 @@
 
 Пример схемы аргументов: [schemas/tool-arguments.example.json](schemas/tool-arguments.example.json).
 
+Сравнение всех вариантов — в README каждой папки, например [schemas/README.md](schemas/README.md).
+
 Вариант с мягкой проверкой только общих полей: [schema_v2](schema_v2/README.md).
 
 Security-режим, где у каждого объявленного поля есть явные границы: [schema_v3](schema_v3/README.md).
 
-Тот же режим под RapidJSON (только draft-04), отдельная схема SSE-кадра и `error: null` рядом с `result`: [schema_v4](schema_v4/README.md).
+Тот же режим под RapidJSON (только draft-04), отдельная схема SSE-кадра и `error: null` рядом с `result`: [schema_v4](schema_v4/README.md). Тот же вариант, где в SSE из уведомлений разрешено только `notifications/progress`: [schema_v5](schema_v5/README.md).
 
 Корень тела — один JSON-объект. Массив, пакет JSON-RPC и любой другой `method` схема отклоняет.
 

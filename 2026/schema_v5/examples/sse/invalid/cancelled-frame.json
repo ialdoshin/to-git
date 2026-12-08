@@ -1,0 +1,11 @@
+{
+  "event": "message",
+  "data": {
+    "jsonrpc": "2.0",
+    "method": "notifications/cancelled",
+    "params": {
+      "requestId": 18,
+      "reason": "User requested cancellation"
+    }
+  }
+}

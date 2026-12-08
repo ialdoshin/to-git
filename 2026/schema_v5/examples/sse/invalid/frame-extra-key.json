@@ -1,0 +1,13 @@
+{
+  "event": "message",
+  "data": {
+    "jsonrpc": "2.0",
+    "method": "notifications/progress",
+    "params": {
+      "progressToken": "progress-18",
+      "progress": 40,
+      "total": 100
+    }
+  },
+  "trace": "x"
+}
