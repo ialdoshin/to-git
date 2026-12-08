@@ -37,12 +37,19 @@ v4 исправляет то, что всплыло при подключени�
 | `result` — объект, `error` нет | проходит |
 | `result` — объект, `error: null` | проходит |
 | `error` — объект, `result` нет или `null` | проходит |
+| `error` — объект, `id` нет | проходит: в MCP 2026-07-28 `id` у ошибки необязателен |
+| `result` — объект, `id` нет | отклоняется |
 | `result` и `error` — оба объекты | отклоняется |
 | Оба `null` или оба отсутствуют | отклоняется |
 
-В `result` объявлены и ограничены `resultType`, `content` (до 256 элементов, `text` до 1 Mi), `isError`, `structuredContent` (до 256 ключей), `inputRequests` (до 16 ключей), `requestState` (до 64 Ki), `supportedVersions`, `capabilities`, `ttlMs`, `cacheScope`, `_meta`.
+В `result` объявлены и ограничены `resultType`, `content` (до 256 элементов, `text` до 1 Mi), `isError`, `structuredContent`, `inputRequests` (до 16 ключей), `requestState` (до 64 Ki), `supportedVersions`, `capabilities`, `ttlMs`, `cacheScope`, `_meta`.
 
-`error.data` — **осознанный компромисс**. По JSON-RPC это произвольная структура, поэтому ограничены тип, длина строки, число элементов и ключей, но не содержимое. Например, `{"@exceptionless": null}` проходит.
+`structuredContent` и `error.data` по спецификации — любое JSON-значение: объект, массив, строка, число, boolean или `null`. Оба поля описаны общим определением `jsonValue`. Строка в нём до 65 536 символов, массив до 256 элементов (каждый элемент снова `jsonValue`), объект до 256 ключей. Содержимое объектов не проверяется — это **осознанный компромисс**. Например, `{"@exceptionless": null}` в `error.data` проходит. Содержимое `structuredContent` проверяет `outputSchema` тулы.
+
+## Проверка на спецификации и реальном трафике
+
+- **Официальные примеры MCP 2026-07-28** из `schema/2026-07-28/examples` репозитория спецификации проходят все 52 проверки. Это запросы `tools/call` и `server/discover`, результаты `CallToolResult`, `DiscoverResult` и `InputRequiredResult`, все виды `content`, ошибки `-32700`, `-32601`, `-32602`, `-32603`, `-32020`, `-32021`, `-32022` и `notifications/progress`. Ответы проверены и телом `application/json`, и SSE-кадром.
+- **Трафик официального TypeScript SDK** (1.32.2), записанный в обоих режимах, `application/json` и `text/event-stream`. Все ответы проходят: успешные, с `isError`, со `structuredContent`, с картинкой и `resource_link`, ошибки JSON-RPC, кадры progress. Не проходят только кадры логов `notifications/message`: профиль их не разрешает. В 2026-07-28 сервер шлёт логи, только если клиент передал `_meta["io.modelcontextprotocol/logLevel"]`. Запросы SDK схема отклоняет: SDK работает по протоколу 2025-11-25 с `initialize` и без `_meta`, а профиль рассчитан на 2026-07-28.
 
 ## SSE-кадр: `mcp-response-sse.json`
 

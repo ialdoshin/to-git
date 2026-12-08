@@ -168,10 +168,8 @@
           "type": "boolean"
         },
         "structuredContent": {
-          "type": "object",
-          "maxProperties": 256,
-          "patternProperties": { "^.{1,256}$": {} },
-          "additionalProperties": false
+          "description": "Структурированный результат тулы. По MCP 2026-07-28 — любое JSON-значение (объект, массив, строка, число, boolean, null). Содержимое проверяет outputSchema тулы.",
+          "$ref": "#/definitions/jsonValue"
         },
         "inputRequests": {
           "description": "Вложенные запросы при input_required. До 16 ключей.",
@@ -214,7 +212,7 @@
       }
     },
     "error": {
-      "description": "JSON-RPC-ошибка. data по спецификации произвольна: ограничены тип, размер и число ключей, но не содержимое. Это осознанный компромисс.",
+      "description": "JSON-RPC-ошибка. data по спецификации произвольна: ограничены тип и размер, но не содержимое. Это осознанный компромисс.",
       "type": "object",
       "maxProperties": 8,
       "patternProperties": { "^.{1,256}$": {} },
@@ -232,77 +230,59 @@
           "maxLength": 8192
         },
         "data": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 0,
-              "maxLength": 65536
-            },
-            {
-              "type": "number",
-              "minimum": -1e+308,
-              "maximum": 1e+308
-            },
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            },
-            {
-              "type": "array",
-              "minItems": 0,
-              "maxItems": 256,
-              "items": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "minLength": 0,
-                    "maxLength": 4096
-                  },
-                  {
-                    "type": "number",
-                    "minimum": -1e+308,
-                    "maximum": 1e+308
-                  },
-                  {
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "type": "object",
-                    "maxProperties": 64,
-                    "patternProperties": { "^.{1,256}$": {} },
-                    "additionalProperties": false
-                  }
-                ]
-              }
-            },
-            {
-              "type": "object",
-              "maxProperties": 64,
-              "patternProperties": { "^.{1,256}$": {} },
-              "additionalProperties": false
-            }
-          ]
+          "description": "Дополнительные сведения об ошибке, любое JSON-значение, в том числе вложенные ошибки. Ограничен размер, не содержимое.",
+          "$ref": "#/definitions/jsonValue"
         }
       }
     },
+    "jsonValue": {
+      "description": "Произвольное JSON-значение с ограниченным размером: строка до 65 536 символов, число, boolean, null, массив до 256 элементов (элементы — снова jsonValue) или объект до 256 ключей. Значения внутри объекта не проверяются.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 65536
+        },
+        {
+          "type": "number",
+          "minimum": -1e+308,
+          "maximum": 1e+308
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/definitions/jsonValue"
+          }
+        },
+        {
+          "type": "object",
+          "maxProperties": 256,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        }
+      ]
+    },
     "message": {
-      "description": "Тело ответа application/json на server/discover или tools/call: ровно одно из result или error, второе поле может отсутствовать или быть null. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Для text/event-stream в поточной цепочке SOWA применяется mcp-response-sse.json, а не этот файл.",
+      "description": "Тело ответа application/json на server/discover или tools/call: ровно одно из result или error, второе поле может отсутствовать или быть null. id обязателен у успешного ответа, у ошибки может отсутствовать, как в MCP 2026-07-28. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Для text/event-stream в поточной цепочке SOWA применяется mcp-response-sse.json, а не этот файл.",
       "type": "object",
       "maxProperties": 4,
       "additionalProperties": false,
-      "required": ["jsonrpc", "id"],
+      "required": ["jsonrpc"],
       "properties": {
         "jsonrpc": {
           "description": "Версия JSON-RPC. Только 2.0.",
           "enum": ["2.0"]
         },
         "id": {
-          "description": "id исходного запроса. null допустим для ошибки, когда id запроса не удалось прочитать.",
+          "description": "id исходного запроса. У успешного ответа обязателен. У ошибки может отсутствовать или быть null, когда id запроса не удалось прочитать.",
           "$ref": "#/definitions/responseId"
         },
         "result": {
@@ -330,8 +310,8 @@
       },
       "oneOf": [
         {
-          "description": "Успех: result — объект, error отсутствует или null.",
-          "required": ["result"],
+          "description": "Успех: result — объект, id есть, error отсутствует или null.",
+          "required": ["result", "id"],
           "properties": {
             "result": {
               "$ref": "#/definitions/result"
