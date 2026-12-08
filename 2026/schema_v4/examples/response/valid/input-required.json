@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "result": {
+    "resultType": "input_required",
+    "requestState": "state-abc"
+  }
+}
