@@ -37,25 +37,40 @@ v4 исправляет то, что всплыло при подключени�
 | `result` — объект, `error` нет | проходит |
 | `result` — объект, `error: null` | проходит |
 | `error` — объект, `result` нет или `null` | проходит |
+| `error` — объект, `id` нет | проходит: в MCP 2026-07-28 `id` у ошибки необязателен |
+| `result` — объект, `id` нет | отклоняется |
 | `result` и `error` — оба объекты | отклоняется |
 | Оба `null` или оба отсутствуют | отклоняется |
 
-В `result` объявлены и ограничены `resultType`, `content` (до 256 элементов, `text` до 1 Mi), `isError`, `structuredContent` (до 256 ключей), `inputRequests` (до 16 ключей), `requestState` (до 64 Ki), `supportedVersions`, `capabilities`, `ttlMs`, `cacheScope`, `_meta`.
+В `result` объявлены и ограничены `resultType`, `content` (до 256 элементов, `text` до 1 Mi), `isError`, `structuredContent`, `inputRequests` (до 16 ключей), `requestState` (до 64 Ki), `supportedVersions`, `capabilities`, `ttlMs`, `cacheScope`, `_meta`.
 
-`error.data` — **осознанный компромисс**. По JSON-RPC это произвольная структура, поэтому ограничены тип, длина строки, число элементов и ключей, но не содержимое. Например, `{"@exceptionless": null}` проходит.
+`structuredContent` и `error.data` по спецификации — любое JSON-значение: объект, массив, строка, число, boolean или `null`. Оба поля описаны общим определением `jsonValue`. Строка в нём до 65 536 символов, массив до 256 элементов (каждый элемент снова `jsonValue`), объект до 256 ключей. Содержимое объектов не проверяется — это **осознанный компромисс**. Например, `{"@exceptionless": null}` в `error.data` проходит. Содержимое `structuredContent` проверяет `outputSchema` тулы.
+
+## Проверка на спецификации и реальном трафике
+
+- **Официальные примеры MCP 2026-07-28** из `schema/2026-07-28/examples` репозитория спецификации проходят все 54 проверки. Это запросы `tools/call` и `server/discover`, результаты `CallToolResult`, `DiscoverResult` и `InputRequiredResult`, все виды `content`, ошибки `-32700`, `-32601`, `-32602`, `-32603`, `-32020`, `-32021`, `-32022`, `notifications/progress`, `notifications/message` и `notifications/cancelled`. Ответы проверены и телом `application/json`, и SSE-кадром.
+- **Трафик официального TypeScript SDK** (1.32.2), записанный в обоих режимах, `application/json` и `text/event-stream`. Все ответы проходят: успешные, с `isError`, со `structuredContent`, с картинкой и `resource_link`, ошибки JSON-RPC, кадры progress и логов `notifications/message`. Запросы SDK схема отклоняет: SDK работает по протоколу 2025-11-25 с `initialize` и без `_meta`, а профиль рассчитан на 2026-07-28.
 
 ## SSE-кадр: `mcp-response-sse.json`
 
 | Поле кадра | Правило |
 | --- | --- |
-| `event` | Строка 1–64. Обязательна, если есть `data` |
-| `data` | Финальное сообщение по правилам `mcp-response.json` либо `notifications/progress` |
+| `event` | Строка 1–64. Необязательна: без строки `event:` конвертер может её не ставить |
+| `data` | Финальное сообщение по правилам `mcp-response.json`, `notifications/progress`, `notifications/message`, `notifications/cancelled` или пустая строка |
 | `id` | id события SSE, строка до 256. Не путать с JSON-RPC `id` внутри `data` |
 | `retry` | Целое 0–86 400 000 |
-| `comment` | Строка до 1024. Кадр только с `comment` (keep-alive) проходит |
+| `comment` | Строка до 1024 |
 | Другие ключи | Отклоняются |
 
-`notifications/progress` требует `progressToken` и `progress`. `total`, `message` и `_meta` необязательны. Другие уведомления, например `notifications/message`, отклоняются.
+Кадр проходит, если в нём есть хотя бы одно из `data`, `comment` или `retry`. Поэтому проходят служебные кадры: keep-alive только с `comment`, кадр только с `retry` и priming-событие с `id` и пустым `data`. Пустой кадр `{}` отклоняется.
+
+| Уведомление | Обязательно | Лимиты |
+| --- | --- | --- |
+| `notifications/progress` | `progressToken`, `progress` | `progress` и `total` от 0 до 2^53 − 1, `message` до 4096 |
+| `notifications/message` (лог) | `level`, `data` | `level` — один из 8 уровней MCP, `logger` до 256, `data` — `jsonValue` |
+| `notifications/cancelled` | `requestId` | `requestId` — строка 1–128 или целое, `reason` до 4096 |
+
+Другие уведомления, например `notifications/tools/list_changed`, отклоняются. Непустая строка в `data` (не JSON-объект) тоже отклоняется.
 
 Файл самодостаточный и имеет собственный `id: "mcp-response-sse-v4"`. Внешнего `$ref` на `mcp-response.json` нет, поэтому резолвер не путает два файла. Определения копирует генератор:
 

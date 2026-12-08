@@ -19,20 +19,26 @@ const schema = {
   id: "mcp-response-sse-v4",
   title: "Кадр SSE с MCP-сообщением, v4",
   description:
-    "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальное сообщение с id или notifications/progress. Кадр только с comment (keep-alive) тоже проходит. Файл собирается командой node tools/build-sse-schema.js, руками не править.",
+    "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальное сообщение, notifications/progress, notifications/message (логи) или notifications/cancelled. Проходят и служебные кадры: только comment (keep-alive), только retry, id с пустым data (priming-событие). Файл собирается командой node tools/build-sse-schema.js, руками не править.",
   type: "object",
   maxProperties: 5,
   additionalProperties: false,
   properties: {
     event: {
-      description: "Тип события SSE. Конвертер ставит message, если сервер не прислал строку event:.",
+      description: "Тип события SSE. Необязателен: если сервер не прислал строку event:, конвертер может его не ставить.",
       type: "string",
       minLength: 1,
       maxLength: 64
     },
     data: {
-      description: "JSON из строк data: события: финальный ответ или notifications/progress.",
-      oneOf: [{ $ref: "#/definitions/message" }, { $ref: "#/definitions/progressNotification" }]
+      description: "JSON из строк data: события: финальный ответ, уведомление или пустая строка у priming-события.",
+      oneOf: [
+        { $ref: "#/definitions/message" },
+        { $ref: "#/definitions/progressNotification" },
+        { $ref: "#/definitions/logNotification" },
+        { $ref: "#/definitions/cancelledNotification" },
+        { description: "Пустой data, например у priming-события с одним id.", type: "string", minLength: 0, maxLength: 0 }
+      ]
     },
     id: {
       description: "id события SSE (строка id:). Не путать с JSON-RPC id внутри data. В профиле 2026 не используется, но может прийти.",
@@ -54,22 +60,22 @@ const schema = {
     }
   },
   anyOf: [
-    { description: "Событие с данными.", required: ["event", "data"] },
-    { description: "Кадр только с комментарием (keep-alive).", required: ["comment"] }
+    { description: "Событие с данными.", required: ["data"] },
+    { description: "Кадр только с комментарием (keep-alive).", required: ["comment"] },
+    { description: "Кадр только с интервалом переподключения.", required: ["retry"] }
   ],
-  dependencies: { data: ["event"] },
   definitions: {
     ...definitions,
     message: { description: "Финальное JSON-RPC-сообщение, правила из mcp-response.json.", ...message },
     progressToken: {
-      description: "Токен прогресса из _meta.progressToken запроса.",
+      description: "Строка 1–128 или целое ±(2^53 − 1): progressToken и requestId.",
       anyOf: [
         { type: "string", minLength: 1, maxLength: 128 },
         { type: "integer", minimum: -9007199254740991, maximum: 9007199254740991 }
       ]
     },
     progressNotification: {
-      description: "notifications/progress внутри SSE того же POST. Других уведомлений профиль не разрешает.",
+      description: "notifications/progress внутри SSE того же POST.",
       type: "object",
       maxProperties: 3,
       additionalProperties: false,
@@ -88,6 +94,53 @@ const schema = {
             progress: { type: "number", minimum: 0, maximum: 9007199254740991 },
             total: { type: "number", minimum: 0, maximum: 9007199254740991 },
             message: { type: "string", minLength: 0, maxLength: 4096 },
+            _meta: { $ref: "#/definitions/meta" }
+          }
+        }
+      }
+    },
+    logNotification: {
+      description: "notifications/message — лог сервера во время вызова. В 2026-07-28 сервер шлёт его, если клиент передал _meta.logLevel.",
+      type: "object",
+      maxProperties: 3,
+      additionalProperties: false,
+      required: ["jsonrpc", "method", "params"],
+      properties: {
+        jsonrpc: { enum: ["2.0"] },
+        method: { enum: ["notifications/message"] },
+        params: {
+          type: "object",
+          maxProperties: 8,
+          patternProperties: key,
+          additionalProperties: false,
+          required: ["level", "data"],
+          properties: {
+            level: { enum: ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"] },
+            logger: { type: "string", minLength: 0, maxLength: 256 },
+            data: { $ref: "#/definitions/jsonValue" },
+            _meta: { $ref: "#/definitions/meta" }
+          }
+        }
+      }
+    },
+    cancelledNotification: {
+      description: "notifications/cancelled — отмена запроса с указанным requestId.",
+      type: "object",
+      maxProperties: 3,
+      additionalProperties: false,
+      required: ["jsonrpc", "method", "params"],
+      properties: {
+        jsonrpc: { enum: ["2.0"] },
+        method: { enum: ["notifications/cancelled"] },
+        params: {
+          type: "object",
+          maxProperties: 8,
+          patternProperties: key,
+          additionalProperties: false,
+          required: ["requestId"],
+          properties: {
+            requestId: { $ref: "#/definitions/progressToken" },
+            reason: { type: "string", minLength: 0, maxLength: 4096 },
             _meta: { $ref: "#/definitions/meta" }
           }
         }

@@ -4,8 +4,7 @@
     "jsonrpc": "2.0",
     "method": "notifications/message",
     "params": {
-      "level": "info",
-      "data": "x"
+      "level": "info"
     }
   }
 }
