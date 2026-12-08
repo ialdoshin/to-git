@@ -1,0 +1,12 @@
+{
+  "event": "message",
+  "data": {
+    "jsonrpc": "2.0",
+    "method": "notifications/message",
+    "params": {
+      "level": "info",
+      "logger": "lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll",
+      "data": "x"
+    }
+  }
+}

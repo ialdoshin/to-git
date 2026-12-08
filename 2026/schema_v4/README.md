@@ -48,21 +48,29 @@ v4 исправляет то, что всплыло при подключени�
 
 ## Проверка на спецификации и реальном трафике
 
-- **Официальные примеры MCP 2026-07-28** из `schema/2026-07-28/examples` репозитория спецификации проходят все 52 проверки. Это запросы `tools/call` и `server/discover`, результаты `CallToolResult`, `DiscoverResult` и `InputRequiredResult`, все виды `content`, ошибки `-32700`, `-32601`, `-32602`, `-32603`, `-32020`, `-32021`, `-32022` и `notifications/progress`. Ответы проверены и телом `application/json`, и SSE-кадром.
-- **Трафик официального TypeScript SDK** (1.32.2), записанный в обоих режимах, `application/json` и `text/event-stream`. Все ответы проходят: успешные, с `isError`, со `structuredContent`, с картинкой и `resource_link`, ошибки JSON-RPC, кадры progress. Не проходят только кадры логов `notifications/message`: профиль их не разрешает. В 2026-07-28 сервер шлёт логи, только если клиент передал `_meta["io.modelcontextprotocol/logLevel"]`. Запросы SDK схема отклоняет: SDK работает по протоколу 2025-11-25 с `initialize` и без `_meta`, а профиль рассчитан на 2026-07-28.
+- **Официальные примеры MCP 2026-07-28** из `schema/2026-07-28/examples` репозитория спецификации проходят все 54 проверки. Это запросы `tools/call` и `server/discover`, результаты `CallToolResult`, `DiscoverResult` и `InputRequiredResult`, все виды `content`, ошибки `-32700`, `-32601`, `-32602`, `-32603`, `-32020`, `-32021`, `-32022`, `notifications/progress`, `notifications/message` и `notifications/cancelled`. Ответы проверены и телом `application/json`, и SSE-кадром.
+- **Трафик официального TypeScript SDK** (1.32.2), записанный в обоих режимах, `application/json` и `text/event-stream`. Все ответы проходят: успешные, с `isError`, со `structuredContent`, с картинкой и `resource_link`, ошибки JSON-RPC, кадры progress и логов `notifications/message`. Запросы SDK схема отклоняет: SDK работает по протоколу 2025-11-25 с `initialize` и без `_meta`, а профиль рассчитан на 2026-07-28.
 
 ## SSE-кадр: `mcp-response-sse.json`
 
 | Поле кадра | Правило |
 | --- | --- |
-| `event` | Строка 1–64. Обязательна, если есть `data` |
-| `data` | Финальное сообщение по правилам `mcp-response.json` либо `notifications/progress` |
+| `event` | Строка 1–64. Необязательна: без строки `event:` конвертер может её не ставить |
+| `data` | Финальное сообщение по правилам `mcp-response.json`, `notifications/progress`, `notifications/message`, `notifications/cancelled` или пустая строка |
 | `id` | id события SSE, строка до 256. Не путать с JSON-RPC `id` внутри `data` |
 | `retry` | Целое 0–86 400 000 |
-| `comment` | Строка до 1024. Кадр только с `comment` (keep-alive) проходит |
+| `comment` | Строка до 1024 |
 | Другие ключи | Отклоняются |
 
-`notifications/progress` требует `progressToken` и `progress`. `total`, `message` и `_meta` необязательны. Другие уведомления, например `notifications/message`, отклоняются.
+Кадр проходит, если в нём есть хотя бы одно из `data`, `comment` или `retry`. Поэтому проходят служебные кадры: keep-alive только с `comment`, кадр только с `retry` и priming-событие с `id` и пустым `data`. Пустой кадр `{}` отклоняется.
+
+| Уведомление | Обязательно | Лимиты |
+| --- | --- | --- |
+| `notifications/progress` | `progressToken`, `progress` | `progress` и `total` от 0 до 2^53 − 1, `message` до 4096 |
+| `notifications/message` (лог) | `level`, `data` | `level` — один из 8 уровней MCP, `logger` до 256, `data` — `jsonValue` |
+| `notifications/cancelled` | `requestId` | `requestId` — строка 1–128 или целое, `reason` до 4096 |
+
+Другие уведомления, например `notifications/tools/list_changed`, отклоняются. Непустая строка в `data` (не JSON-объект) тоже отклоняется.
 
 Файл самодостаточный и имеет собственный `id: "mcp-response-sse-v4"`. Внешнего `$ref` на `mcp-response.json` нет, поэтому резолвер не путает два файла. Определения копирует генератор:
 
