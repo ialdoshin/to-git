@@ -14,6 +14,8 @@
 
 Security-режим, где у каждого объявленного поля есть явные границы: [schema_v3](schema_v3/README.md).
 
+Тот же режим под RapidJSON (только draft-04), отдельная схема SSE-кадра и `error: null` рядом с `result`: [schema_v4](schema_v4/README.md).
+
 Корень тела — один JSON-объект. Массив, пакет JSON-RPC и любой другой `method` схема отклоняет.
 
 ## Общие поля

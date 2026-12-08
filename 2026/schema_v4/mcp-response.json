@@ -1,0 +1,303 @@
+{
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "id": "mcp-response-v4",
+  "title": "Финальное JSON-RPC-сообщение MCP-ответа, v4",
+  "description": "Тело ответа application/json на server/discover или tools/call: ровно одно из result или error, второе поле может отсутствовать или быть null. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Для text/event-stream в поточной цепочке SOWA применяется mcp-response-sse.json, а не этот файл.",
+  "type": "object",
+  "maxProperties": 4,
+  "additionalProperties": false,
+  "required": ["jsonrpc", "id"],
+  "properties": {
+    "jsonrpc": {
+      "description": "Версия JSON-RPC. Только 2.0.",
+      "enum": ["2.0"]
+    },
+    "id": {
+      "description": "id исходного запроса. null допустим для ошибки, когда id запроса не удалось прочитать.",
+      "$ref": "#/definitions/responseId"
+    },
+    "result": {
+      "description": "Успешный результат или null. Какое из result и error задано, решает oneOf ниже.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/result"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "error": {
+      "description": "Ошибка или null. Многие генераторы ставят error: null в успешном ответе, это допустимо.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/error"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Успех: result — объект, error отсутствует или null.",
+      "required": ["result"],
+      "properties": {
+        "result": {
+          "$ref": "#/definitions/result"
+        },
+        "error": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "description": "Ошибка: error — объект, result отсутствует или null.",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "$ref": "#/definitions/error"
+        },
+        "result": {
+          "type": "null"
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "responseId": {
+      "description": "Строка 1–128 символов, целое в пределах ±(2^53 − 1) или null.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "shortText": {
+      "description": "Короткая непустая строка до 256 символов.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "protocolVersion": {
+      "description": "Версия протокола в формате ГГГГ-ММ-ДД.",
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 10,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "meta": {
+      "description": "Метаданные ответа. До 32 ключей, имя ключа 1–256 символов.",
+      "type": "object",
+      "maxProperties": 32,
+      "patternProperties": { "^.{1,256}$": {} },
+      "additionalProperties": false,
+      "properties": {
+        "io.modelcontextprotocol/serverInfo": {
+          "description": "Сведения о сервере. Если переданы, name и version обязательны.",
+          "type": "object",
+          "maxProperties": 16,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {
+            "name": {
+              "$ref": "#/definitions/shortText"
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        }
+      }
+    },
+    "contentItem": {
+      "description": "Элемент content. Обязателен type. До 16 ключей.",
+      "type": "object",
+      "maxProperties": 16,
+      "patternProperties": { "^.{1,256}$": {} },
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1048576
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      }
+    },
+    "result": {
+      "description": "Результат server/discover или tools/call. resultType необязателен: серверы на прежнем формате MCP его не присылают. Пропускать ли input_required, решает сервис 2.",
+      "type": "object",
+      "maxProperties": 32,
+      "patternProperties": { "^.{1,256}$": {} },
+      "additionalProperties": false,
+      "properties": {
+        "resultType": {
+          "description": "Тип результата. Если поле есть — complete или input_required.",
+          "enum": ["complete", "input_required"]
+        },
+        "content": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/definitions/contentItem"
+          }
+        },
+        "isError": {
+          "type": "boolean"
+        },
+        "structuredContent": {
+          "type": "object",
+          "maxProperties": 256,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        },
+        "inputRequests": {
+          "description": "Вложенные запросы при input_required. До 16 ключей.",
+          "type": "object",
+          "maxProperties": 16,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        },
+        "requestState": {
+          "description": "Непрозрачное состояние для повторного вызова при input_required.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "supportedVersions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/definitions/protocolVersion"
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "maxProperties": 32,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        },
+        "ttlMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800000
+        },
+        "cacheScope": {
+          "enum": ["public", "private"]
+        },
+        "_meta": {
+          "$ref": "#/definitions/meta"
+        }
+      }
+    },
+    "error": {
+      "description": "JSON-RPC-ошибка. data по спецификации произвольна: ограничены тип, размер и число ключей, но не содержимое. Это осознанный компромисс.",
+      "type": "object",
+      "maxProperties": 8,
+      "patternProperties": { "^.{1,256}$": {} },
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "message": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 8192
+        },
+        "data": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 65536
+            },
+            {
+              "type": "number",
+              "minimum": -1e+308,
+              "maximum": 1e+308
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 256,
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 4096
+                  },
+                  {
+                    "type": "number",
+                    "minimum": -1e+308,
+                    "maximum": 1e+308
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "maxProperties": 64,
+                    "patternProperties": { "^.{1,256}$": {} },
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            {
+              "type": "object",
+              "maxProperties": 64,
+              "patternProperties": { "^.{1,256}$": {} },
+              "additionalProperties": false
+            }
+          ]
+        }
+      }
+    }
+  }
+}

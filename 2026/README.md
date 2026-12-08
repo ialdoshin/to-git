@@ -17,6 +17,7 @@
 - [Общая схема SOWA на discover и tools/call](08-sowa-schema.md)
 - [Схема SOWA v2: только общие поля, мягкая проверка](schema_v2/README.md)
 - [Схема SOWA v3: security-режим, явные границы у каждого поля](schema_v3/README.md)
+- [Схема SOWA v4: draft-04 для RapidJSON, SSE-кадр, error: null](schema_v4/README.md)
 
 ## Диаграммы
 

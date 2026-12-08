@@ -1,0 +1,22 @@
+{
+  "event": "message",
+  "data": {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "В Варшаве +12 °C"
+        }
+      ]
+    },
+    "error": {
+      "code": -32603,
+      "message": "Internal error",
+      "data": {
+        "@exceptionless": null
+      }
+    }
+  }
+}
