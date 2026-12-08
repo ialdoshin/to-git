@@ -19,7 +19,7 @@ const schema = {
   id: "mcp-response-sse-v5",
   title: "Кадр SSE с MCP-сообщением, v5",
   description:
-    "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальный ответ на tools/call или notifications/progress. Другие уведомления (логи, cancelled и т. д.) отклоняются. Проходят и служебные кадры: только comment (keep-alive), только retry, id с пустым data (priming-событие). Файл собирается командой node tools/build-sse-schema.js, руками не править.",
+    "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальный ответ на server/discover или tools/call либо notifications/progress. Другие уведомления (логи, cancelled и т. д.) отклоняются. Проходят и служебные кадры: только comment (keep-alive), только retry, id с пустым data (priming-событие). Файл собирается командой node tools/build-sse-schema.js, руками не править.",
   type: "object",
   maxProperties: 5,
   additionalProperties: false,

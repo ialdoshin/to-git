@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-04/schema#",
   "id": "mcp-response-sse-v5",
   "title": "Кадр SSE с MCP-сообщением, v5",
-  "description": "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальный ответ на tools/call или notifications/progress. Другие уведомления (логи, cancelled и т. д.) отклоняются. Проходят и служебные кадры: только comment (keep-alive), только retry, id с пустым data (priming-событие). Файл собирается командой node tools/build-sse-schema.js, руками не править.",
+  "description": "То, что JsonValidation в поточной цепочке SOWA получает от EventSourceConverter (convertData: true): объект кадра {event, data, id?, retry?, comment?}, где data — уже разобранный JSON. Проверяется каждый кадр: финальный ответ на server/discover или tools/call либо notifications/progress. Другие уведомления (логи, cancelled и т. д.) отклоняются. Проходят и служебные кадры: только comment (keep-alive), только retry, id с пустым data (priming-событие). Файл собирается командой node tools/build-sse-schema.js, руками не править.",
   "type": "object",
   "maxProperties": 5,
   "additionalProperties": false,
@@ -88,6 +88,13 @@
       "minLength": 1,
       "maxLength": 256
     },
+    "protocolVersion": {
+      "description": "Версия протокола в формате ГГГГ-ММ-ДД.",
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 10,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
     "meta": {
       "description": "Метаданные ответа. До 32 ключей, имя ключа 1–256 символов.",
       "type": "object",
@@ -146,7 +153,7 @@
       }
     },
     "result": {
-      "description": "Результат tools/call. resultType необязателен: серверы на прежнем формате MCP его не присылают. Пропускать ли input_required, решает сервис 2.",
+      "description": "Результат server/discover или tools/call. resultType необязателен: серверы на прежнем формате MCP его не присылают. Пропускать ли input_required, решает сервис 2.",
       "type": "object",
       "maxProperties": 32,
       "patternProperties": { "^.{1,256}$": {} },
@@ -183,6 +190,28 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 65536
+        },
+        "supportedVersions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/definitions/protocolVersion"
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "maxProperties": 32,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        },
+        "ttlMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800000
+        },
+        "cacheScope": {
+          "enum": ["public", "private"]
         },
         "_meta": {
           "$ref": "#/definitions/meta"
@@ -249,7 +278,7 @@
       ]
     },
     "message": {
-      "description": "Тело ответа application/json на tools/call: ровно одно из result или error, второе поле может отсутствовать или быть null. id обязателен у успешного ответа, у ошибки может отсутствовать, как в MCP 2026-07-28. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Для text/event-stream в поточной цепочке SOWA применяется mcp-response-sse.json, а не этот файл.",
+      "description": "Тело ответа application/json на server/discover или tools/call: ровно одно из result или error, второе поле может отсутствовать или быть null. id обязателен у успешного ответа, у ошибки может отсутствовать, как в MCP 2026-07-28. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Для text/event-stream в поточной цепочке SOWA применяется mcp-response-sse.json, а не этот файл.",
       "type": "object",
       "maxProperties": 4,
       "additionalProperties": false,

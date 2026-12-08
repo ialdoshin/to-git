@@ -15,11 +15,11 @@ v4 исправляет то, что всплыло при подключени�
 
 ## Чем эта папка отличается от других
 
-От v3 v4 отличается тем, что использует только draft-04, и все правила действительно работают в RapidJSON. Ещё в ней есть отдельная схема SSE-кадра, проходит `error: null` рядом с `result`, `resultType` необязателен, `structuredContent` и `error.data` — любое JSON-значение, а у ошибки может не быть `id`. От v5 — тем, что разрешает `server/discover`, а в SSE ещё логи `notifications/message` и `notifications/cancelled`.
+От v3 v4 отличается тем, что использует только draft-04, и все правила действительно работают в RapidJSON. Ещё в ней есть отдельная схема SSE-кадра, проходит `error: null` рядом с `result`, `resultType` необязателен, `structuredContent` и `error.data` — любое JSON-значение, а у ошибки может не быть `id`. От v5 — тем, что в SSE разрешает ещё логи `notifications/message` и `notifications/cancelled`.
 
 | | [schemas](../schemas/README.md) | [v2](../schema_v2/README.md) | [v3](../schema_v3/README.md) | **v4** | [v5](../schema_v5/README.md) |
 | --- | --- | --- | --- | --- | --- |
-| Суть | Строгая: значения профиля зашиты в схему | Мягкая: только наличие и типы общих полей | Security-режим: у каждого поля границы | v3 под RapidJSON, схема SSE-кадра, сверка с MCP 2026-07-28 | v4 только для `tools/call` |
+| Суть | Строгая: значения профиля зашиты в схему | Мягкая: только наличие и типы общих полей | Security-режим: у каждого поля границы | v3 под RapidJSON, схема SSE-кадра, сверка с MCP 2026-07-28 | v4, но в SSE только `notifications/progress` |
 | Ключевые слова | draft-07 | draft-07 | draft-07 | draft-04 | draft-04 |
 | Неизвестные ключи | отклоняются | проходят | проходят, число и длина имени ограничены | как v3 | как v3 |
 | Схема SSE-кадра | нет | нет | нет | да: ответ, progress, логи, cancelled | да: ответ и progress |
@@ -29,7 +29,7 @@ v4 исправляет то, что всплыло при подключени�
 | | [schemas](../schemas/README.md) | [v2](../schema_v2/README.md) | [v3](../schema_v3/README.md) | **v4** | [v5](../schema_v5/README.md) |
 | --- | --- | --- | --- | --- | --- |
 | Запрос `tools/call` | + | + | + | + | + |
-| Запрос `server/discover` | + | + | + | + | − |
+| Запрос `server/discover` | + | + | + | + | + |
 | Без `clientInfo` | − | − | + | + | + |
 | Без `arguments` | − | + | + | + | + |
 | `jsonrpc: "1.0"` | − | +\* | +\* | − | − |

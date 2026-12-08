@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-04/schema#",
   "id": "mcp-request-v5",
-  "title": "Конверт MCP-запроса tools/call, v5",
-  "description": "Тело запроса tools/call — единственного разрешённого метода. У каждого объявленного поля есть явные границы. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Длина имени неизвестного ключа ограничена через patternProperties ^.{1,256}$ и additionalProperties: false. Превышение лимита — обычная ошибка валидации, а не сбой.",
+  "title": "Конверт MCP-запроса, v5",
+  "description": "Общие поля для server/discover и tools/call. У каждого объявленного поля есть явные границы. Только ключевые слова draft-04: RapidJSON не исполняет const, propertyNames и if/then. Длина имени неизвестного ключа ограничена через patternProperties ^.{1,256}$ и additionalProperties: false. Превышение лимита — обычная ошибка валидации, а не сбой.",
   "type": "object",
   "maxProperties": 4,
   "additionalProperties": false,
@@ -17,14 +17,35 @@
       "$ref": "#/definitions/requestId"
     },
     "method": {
-      "description": "Вызываемый метод MCP. Разрешён только tools/call. Должен совпадать с заголовком Mcp-Method.",
-      "enum": ["tools/call"]
+      "description": "Вызываемый метод MCP. Разрешены только server/discover и tools/call. Для tools/call дополнительно применяется toolsCallParams. Должен совпадать с заголовком Mcp-Method.",
+      "enum": ["server/discover", "tools/call"]
     },
     "params": {
-      "description": "Параметры вызова. Правила — в определении params.",
+      "description": "Параметры вызова. Общие для обоих методов правила — в определении params.",
       "$ref": "#/definitions/params"
     }
   },
+  "oneOf": [
+    {
+      "description": "server/discover: дополнительных правил нет.",
+      "properties": {
+        "method": {
+          "enum": ["server/discover"]
+        }
+      }
+    },
+    {
+      "description": "tools/call: params дополнительно проверяется по toolsCallParams.",
+      "properties": {
+        "method": {
+          "enum": ["tools/call"]
+        },
+        "params": {
+          "$ref": "#/definitions/toolsCallParams"
+        }
+      }
+    }
+  ],
   "definitions": {
     "requestId": {
       "description": "Идентификатор JSON-RPC: непустая строка до 128 символов либо целое в пределах безопасного целого JavaScript ±(2^53 − 1). null и дробные числа запрещены. Используется для id и progressToken.",
@@ -69,27 +90,16 @@
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
     },
     "params": {
-      "description": "Параметры tools/call. Обязательны _meta и name, arguments необязателен. Прочие ключи из MCP (inputResponses, requestState) и неизвестные проходят; ключей не больше 16.",
+      "description": "Параметры запроса для обоих методов. Обязателен только _meta. Для tools/call поверх применяется toolsCallParams. Неизвестные ключи проходят; ключей не больше 16.",
       "type": "object",
       "maxProperties": 16,
       "patternProperties": { "^.{1,256}$": {} },
       "additionalProperties": false,
-      "required": ["_meta", "name"],
+      "required": ["_meta"],
       "properties": {
         "_meta": {
           "description": "Метаданные запроса. Правила — в определении meta.",
           "$ref": "#/definitions/meta"
-        },
-        "name": {
-          "description": "Имя вызываемой тулы. Правила — в toolName.",
-          "$ref": "#/definitions/toolName"
-        },
-        "arguments": {
-          "description": "Аргументы тулы. Необязателен. Здесь проверяются только тип объекта, число ключей (до 64) и длина имён; состав и значения проверяет отдельная схема тулы, выбранная по Mcp-Name.",
-          "type": "object",
-          "maxProperties": 64,
-          "patternProperties": { "^.{1,256}$": {} },
-          "additionalProperties": false
         }
       }
     },
@@ -164,6 +174,27 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9_.-]+$"
+    },
+    "toolsCallParams": {
+      "description": "Дополнительные правила params для tools/call: обязательно name, arguments необязателен. Применяются поверх общего определения params.",
+      "type": "object",
+      "maxProperties": 16,
+      "patternProperties": { "^.{1,256}$": {} },
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "description": "Имя вызываемой тулы. Правила — в toolName.",
+          "$ref": "#/definitions/toolName"
+        },
+        "arguments": {
+          "description": "Аргументы тулы. Необязателен. Здесь проверяются только тип объекта, число ключей (до 64) и длина имён; состав и значения проверяет отдельная схема тулы, выбранная по Mcp-Name.",
+          "type": "object",
+          "maxProperties": 64,
+          "patternProperties": { "^.{1,256}$": {} },
+          "additionalProperties": false
+        }
+      }
     }
   }
 }

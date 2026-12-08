@@ -16,7 +16,7 @@
 
 Security-режим, где у каждого объявленного поля есть явные границы: [schema_v3](schema_v3/README.md).
 
-Тот же режим под RapidJSON (только draft-04), отдельная схема SSE-кадра и `error: null` рядом с `result`: [schema_v4](schema_v4/README.md). Вариант только для `tools/call`, где в SSE разрешено одно уведомление `notifications/progress`: [schema_v5](schema_v5/README.md).
+Тот же режим под RapidJSON (только draft-04), отдельная схема SSE-кадра и `error: null` рядом с `result`: [schema_v4](schema_v4/README.md). Тот же вариант, где в SSE из уведомлений разрешено только `notifications/progress`: [schema_v5](schema_v5/README.md).
 
 Корень тела — один JSON-объект. Массив, пакет JSON-RPC и любой другой `method` схема отклоняет.
 

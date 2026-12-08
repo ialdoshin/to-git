@@ -14,7 +14,7 @@
 
 | | [schemas](../schemas/README.md) | **v2** | [v3](../schema_v3/README.md) | [v4](../schema_v4/README.md) | [v5](../schema_v5/README.md) |
 | --- | --- | --- | --- | --- | --- |
-| Суть | Строгая: значения профиля зашиты в схему | Мягкая: только наличие и типы общих полей | Security-режим: у каждого поля границы | v3 под RapidJSON, схема SSE-кадра, сверка с MCP 2026-07-28 | v4 только для `tools/call` |
+| Суть | Строгая: значения профиля зашиты в схему | Мягкая: только наличие и типы общих полей | Security-режим: у каждого поля границы | v3 под RapidJSON, схема SSE-кадра, сверка с MCP 2026-07-28 | v4, но в SSE только `notifications/progress` |
 | Ключевые слова | draft-07 | draft-07 | draft-07 | draft-04 | draft-04 |
 | Неизвестные ключи | отклоняются | проходят | проходят, число и длина имени ограничены | как v3 | как v3 |
 | Схема SSE-кадра | нет | нет | нет | да: ответ, progress, логи, cancelled | да: ответ и progress |
@@ -24,7 +24,7 @@
 | | [schemas](../schemas/README.md) | **v2** | [v3](../schema_v3/README.md) | [v4](../schema_v4/README.md) | [v5](../schema_v5/README.md) |
 | --- | --- | --- | --- | --- | --- |
 | Запрос `tools/call` | + | + | + | + | + |
-| Запрос `server/discover` | + | + | + | + | − |
+| Запрос `server/discover` | + | + | + | + | + |
 | Без `clientInfo` | − | − | + | + | + |
 | Без `arguments` | − | + | + | + | + |
 | `jsonrpc: "1.0"` | − | +\* | +\* | − | − |

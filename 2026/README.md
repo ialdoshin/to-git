@@ -18,7 +18,7 @@
 - [Схема SOWA v2: только общие поля, мягкая проверка](schema_v2/README.md)
 - [Схема SOWA v3: security-режим, явные границы у каждого поля](schema_v3/README.md)
 - [Схема SOWA v4: draft-04 для RapidJSON, SSE-кадр, error: null](schema_v4/README.md)
-- [Схема SOWA v5: только tools/call, в SSE только notifications/progress](schema_v5/README.md)
+- [Схема SOWA v5: как v4, но в SSE только notifications/progress](schema_v5/README.md)
 
 ## Диаграммы
 
