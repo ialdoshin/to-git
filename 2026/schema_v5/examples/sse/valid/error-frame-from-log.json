@@ -1,0 +1,14 @@
+{
+  "event": "message",
+  "data": {
+    "error": {
+      "code": -32603,
+      "message": "Internal error",
+      "data": {
+        "@exceptionless": null
+      }
+    },
+    "id": 20,
+    "jsonrpc": "2.0"
+  }
+}

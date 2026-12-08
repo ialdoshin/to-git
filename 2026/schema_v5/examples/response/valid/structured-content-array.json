@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "resultType": "complete",
+    "content": [
+      {
+        "type": "text",
+        "text": "Found 2 users"
+      }
+    ],
+    "structuredContent": [
+      {
+        "id": "1",
+        "name": "Alice"
+      },
+      {
+        "id": "2",
+        "name": "Bob"
+      }
+    ]
+  }
+}

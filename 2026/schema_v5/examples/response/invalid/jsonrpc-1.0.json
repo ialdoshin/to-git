@@ -1,0 +1,12 @@
+{
+  "jsonrpc": "1.0",
+  "id": 20,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "В Варшаве +12 °C"
+      }
+    ]
+  }
+}
