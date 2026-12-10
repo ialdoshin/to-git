@@ -18,11 +18,21 @@ Transports:
   * stdio (default): newline-delimited JSON-RPC on stdin/stdout.
   * Streamable HTTP: POST only, JSON responses, no SSE, no sessions.
 
-Default roots (SOWA mount points):
-  /sowa              profiles: /sowa/profile_storage/<kind>/<profile>/
-  /sowalogs          logs:     /sowalogs/<profile>/services/<service_type>/*.log
-  /sowarun           runtime:  /sowarun/<profile>/service_profile_status.sock
+Default roots (SOWA 6.1 mount points, see the administration and developer guides):
+  /sowa              /sowa/<profile>/{system,services,common,public}  generated profile
+                     /sowa/profile_storage/custom/<profile>/           profile resources
+                     /sowa/profile_storage/storage/settings.yml        configurator timeouts
+                     /sowa/backup/<profile>/                           config backups
+  /sowalogs          sowa-config.log, sowa-nginx.log, sowa-mds.log     global logs
+                     <profile>/system/main_error.log                   profile log
+                     <profile>/services/<type>/<id>_access.log|_error.log|_mds.log
+                     <profile>/services/<type>/<id>/<stage>/<request_id>.log   EVH logs
+                     <profile>/services/<type>/<id>_mds/...            ModSecurity audit
+  /sowarun           /sowarun/<profile>/  temp files, pid files, unix sockets
   /usr/local/sowa    installed product
+
+/sowa/<profile>/cert/private and any file containing a PEM private key are never
+returned.
 
 Examples:
   python3 sowa_mcp.py                                   # stdio
@@ -56,7 +66,7 @@ except ImportError:  # pragma: no cover
     sys.exit(1)
 
 SERVER_NAME = "sowa-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
 PROTOCOL_2026 = "2026-07-28"
 STATELESS_VERSIONS = [PROTOCOL_2026]
@@ -82,13 +92,19 @@ DENY_NAME_GLOBS = [
     "*.kdb", "*.sth", "*.p8", "*.der", "id_rsa*", "id_ecdsa*", "id_ed25519*",
     ".htpasswd", "*.htpasswd", "*passwd*", "*secret*", "*.vault",
 ]
+DENY_DIR_NAMES = ["private"]
+PRIVATE_KEY_MARKER = b"PRIVATE KEY-----"
+
+EVH_STAGES = ("client_request", "client_response", "upstream_request", "upstream_response")
+GLOBAL_LOGS = ("sowa-config.log", "sowa-nginx.log", "sowa-mds.log")
+SOWA_NON_PROFILE_DIRS = ("profile_storage", "backup", "distrib", "lost+found")
 
 SECRET_KEY_RE = re.compile(
     r"(?i)(\b[\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"
     r"passphrase|pass_phrase|credentials?|client_secret|ssl_password_file)[\w.-]*\b"
     r"[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;}#]+)"
 )
-AUTH_HEADER_RE = re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(\w+\s+)?([^\s\",;]+)")
+AUTH_HEADER_RE = re.compile(r"(?i)(\b(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)(\w+\s+)?([^\s\"',;]+)")
 PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S
 )
@@ -100,6 +116,8 @@ ACCESS_REQUEST_RE = re.compile(
     r"\"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE) (\S+)(?: HTTP/[\d.]+)?\" (\d{3}) "
 )
 ACCESS_STATUS_FALLBACK_RE = re.compile(r"(?:^|[\s\"=])([1-5]\d\d)(?=[\s\"]|$)")
+MODSEC_RE = re.compile(r"ModSecurity: (.*?)(?: Matched| \[|$)")
+MODSEC_TAG_RE = re.compile(r"\[(id|msg|uri|unique_id|severity|file|line) \"([^\"]*)\"\]")
 
 LOG_LEVELS = ["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"]
 
@@ -169,7 +187,39 @@ def is_denied_name(path):
     for g in CONFIG.deny_globs:
         if fnmatch.fnmatch(name, g.lower()):
             return True
+    parts = path.split(os.sep)
+    for i, part in enumerate(parts[:-1]):
+        if part in DENY_DIR_NAMES and i > 0 and parts[i - 1] == "cert":
+            return True
     return False
+
+
+def contains_private_key(data):
+    return PRIVATE_KEY_MARKER in data and b"-----BEGIN " in data
+
+
+def file_has_private_key(real, limit=8 * 1024 * 1024):
+    """Scan the head of a file (decompressed for .gz) for a PEM private key."""
+    try:
+        with open_maybe_gzip(real) as f:
+            prev = b""
+            read = 0
+            while read < limit:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                read += len(chunk)
+                if contains_private_key(prev[-64:] + chunk):
+                    return True
+                prev = chunk
+    except (OSError, EOFError, ValueError):
+        return False
+    return False
+
+
+def ensure_no_private_key(real):
+    if file_has_private_key(real):
+        raise ToolError("access denied: %s contains a private key" % real)
 
 
 def resolve_path(path, must_exist=True):
@@ -351,6 +401,8 @@ def tail_lines(real, n, max_bytes):
 
 
 def iter_tail_lines(real, max_lines):
+    if file_has_private_key(real):
+        return []
     lines, _ = tail_lines(real, max_lines, CONFIG.max_scan_bytes)
     return lines
 
@@ -487,11 +539,22 @@ class _Yaml(object):
     def is_seq(content):
         return content == "-" or content.startswith("- ")
 
+    @staticmethod
+    def is_include(content):
+        return content.startswith("!include:") or content.startswith("!include :")
+
+    def include_then_seq(self, indent):
+        j = self.i
+        while j < len(self.lines) and self.lines[j][0] == indent and self.is_include(self.lines[j][1]):
+            j += 1
+        return j > self.i and j < len(self.lines) and self.lines[j][0] == indent \
+            and self.is_seq(self.lines[j][1])
+
     def block(self, indent):
         ln = self.peek()
         if ln is None:
             return None
-        if self.is_seq(ln[1]):
+        if self.is_seq(ln[1]) or self.include_then_seq(ln[0]):
             return self.seq(ln[0])
         return self.mapping(ln[0])
 
@@ -532,6 +595,10 @@ class _Yaml(object):
                 return None
             if nxt[0] > indent or (nxt[0] == indent and self.is_seq(nxt[1]) and not seq_parent):
                 return self.block(nxt[0])
+            if nxt[0] == indent and not seq_parent and self.is_include(nxt[1]):
+                # `key:` followed by `!include: f` on the same column: sowa-config takes the
+                # value of `key` from the file (plus any `- item` lines that follow).
+                return self.seq(indent)
             return None
         return _scalar(rest)
 
@@ -553,6 +620,11 @@ class _Yaml(object):
         result = []
         while True:
             ln = self.peek()
+            if ln is not None and ln[0] == indent and self.is_include(ln[1]):
+                key, rest = _split_key(ln[1])
+                self.i += 1
+                result.append(collections.OrderedDict([("!include", self.value_after(rest, indent))]))
+                continue
             if ln is None or ln[0] != indent or not self.is_seq(ln[1]):
                 if ln is not None and ln[0] > indent:
                     raise YamlError("bad indentation at line %d" % (ln[2] + 1))
@@ -602,11 +674,17 @@ def discover_profiles():
 
     for kind in _listdir(CONFIG.profile_storage):
         kdir = os.path.join(CONFIG.profile_storage, kind)
-        if not os.path.isdir(kdir):
+        if not os.path.isdir(kdir) or kind == "storage":
             continue
         for name in _listdir(kdir):
             if os.path.isdir(os.path.join(kdir, name)):
                 add(name, "storage", os.path.join(kdir, name))
+    for name in _listdir(CONFIG.sowa_root):
+        d = os.path.join(CONFIG.sowa_root, name)
+        if name in SOWA_NON_PROFILE_DIRS or not os.path.isdir(d) or os.path.islink(d):
+            continue
+        if any(os.path.isdir(os.path.join(d, sub)) for sub in ("system", "services")):
+            add(name, "generated", d)
     for name in _listdir(CONFIG.logs_root):
         if os.path.isdir(os.path.join(CONFIG.logs_root, name)):
             add(name, "logs", os.path.join(CONFIG.logs_root, name))
@@ -647,7 +725,13 @@ def find_profile_configs(profile):
     """YAML files that describe the profile, best candidates first."""
     info = profile_dirs(profile)
     candidates = []
-    for d in info.get("storage", []):
+    search_dirs = list(info.get("storage", []))
+    for d in info.get("generated", []):
+        search_dirs.append(os.path.join(d, "system"))
+    search_dirs.append(os.path.join(CONFIG.sowa_root, "backup", profile, "restored"))
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
         for path in walk_files(d, max_depth=3, max_files=5000):
             if path.lower().endswith((".yml", ".yaml")) and "/schemes/" not in path:
                 candidates.append(path)
@@ -694,15 +778,35 @@ def find_profile_configs(profile):
     return sorted(seen, key=score)
 
 
+def is_transaction_path(path):
+    """EVH stage files and ModSecurity Concurrent audit files: one file per request."""
+    parts = path.split(os.sep)
+    for part in parts[:-1]:
+        if part in EVH_STAGES or part.endswith("_mds"):
+            return True
+    return False
+
+
+def walk_log_dir(top, max_depth=6):
+    """Like walk_files, but does not descend into per-request transaction directories."""
+    top_depth = top.rstrip(os.sep).count(os.sep)
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        if dirpath.count(os.sep) - top_depth >= max_depth:
+            dirnames[:] = []
+        dirnames[:] = sorted(d for d in dirnames if d not in EVH_STAGES and not d.endswith("_mds"))
+        for fn in sorted(filenames):
+            yield os.path.join(dirpath, fn)
+
+
 def profile_log_files(profile, include_rotated=True):
     info = profile_dirs(profile)
     files = []
     for d in info.get("logs", []):
-        for path in walk_files(d, max_depth=6):
+        for path in walk_log_dir(d):
             name = os.path.basename(path)
-            if ".log" not in name and not name.endswith((".gz", ".txt", ".out", ".err")):
+            if ".log" not in name and not name.endswith((".gz", ".debug", ".txt", ".out", ".err")):
                 continue
-            if not include_rotated and not name.endswith(".log"):
+            if not include_rotated and not name.endswith((".log", ".debug")):
                 continue
             files.append(path)
     return files
@@ -710,7 +814,9 @@ def profile_log_files(profile, include_rotated=True):
 
 def classify_log(path):
     name = os.path.basename(path).lower()
-    if "access" in name:
+    if re.search(r"_mds\.(log|debug)", name):
+        return "mds"
+    if "access" in name or "acces." in name:
         return "access"
     if "error" in name:
         return "error"
@@ -729,7 +835,7 @@ def collect_log_targets(args, kinds=None, include_rotated=False):
     if path:
         real = resolve_path(path)
         if os.path.isdir(real):
-            for f in walk_files(real, max_depth=8):
+            for f in walk_log_dir(real, max_depth=8):
                 files.append(f)
         else:
             files.append(real)
@@ -743,7 +849,7 @@ def collect_log_targets(args, kinds=None, include_rotated=False):
         if file_glob and not fnmatch.fnmatch(name, file_glob):
             continue
         if not file_glob and not path:
-            if not include_rotated and not name.endswith(".log"):
+            if not include_rotated and not name.endswith((".log", ".debug")):
                 continue
         if kinds and classify_log(f) not in kinds and not path:
             continue
@@ -755,6 +861,89 @@ def collect_log_targets(args, kinds=None, include_rotated=False):
         out.append(f)
     out.sort(key=lambda p: (-os.stat(p).st_mtime, p))
     return out
+
+
+INCLUDE_KEYS = ("!include", "!include:")
+
+
+def _load_included(ref, base_dir, depth, included, problems):
+    if not isinstance(ref, str) or not ref.strip():
+        problems.append("!include with empty or non-string value: %r" % (ref,))
+        return None
+    path = ref if os.path.isabs(ref) else os.path.join(base_dir, ref)
+    try:
+        real = resolve_path(path)
+        require_regular_file(real)
+    except ToolError as e:
+        problems.append("!include %s: %s" % (ref, e))
+        return None
+    if real not in included:
+        included.append(real)
+    try:
+        with open(real, "rb") as f:
+            data = f.read(4 * 1024 * 1024)
+        if contains_private_key(data):
+            problems.append("!include %s: contains a private key, skipped" % ref)
+            return None
+        doc = parse_yaml(decode(data))
+    except (OSError, YamlError) as e:
+        problems.append("!include %s: %s" % (ref, e))
+        return None
+    return _resolve_includes(doc, os.path.dirname(real), depth + 1, included, problems)
+
+
+def _resolve_includes(node, base_dir, depth, included, problems):
+    """Inline `!include: file` (or a list of files) the way sowa-config does."""
+    if depth > 10:
+        problems.append("!include nesting deeper than 10 levels in %s" % base_dir)
+        return node
+    if isinstance(node, dict):
+        out = collections.OrderedDict()
+        for k, v in node.items():
+            if k in INCLUDE_KEYS:
+                refs = v if isinstance(v, list) else [v]
+                for ref in refs:
+                    sub = _load_included(ref, base_dir, depth, included, problems)
+                    if sub is None:
+                        continue
+                    if not isinstance(sub, dict):
+                        problems.append("!include %s inside a mapping is not a mapping" % ref)
+                        continue
+                    for sk, sv in sub.items():
+                        if sk in out and isinstance(out[sk], list) and isinstance(sv, list):
+                            out[sk] = out[sk] + sv
+                        else:
+                            out[sk] = sv
+            else:
+                out[k] = _resolve_includes(v, base_dir, depth, included, problems)
+        return out
+    if isinstance(node, list):
+        out = []
+        for item in node:
+            if isinstance(item, dict) and len(item) == 1 and list(item.keys())[0] in INCLUDE_KEYS:
+                ref = list(item.values())[0]
+                for r in (ref if isinstance(ref, list) else [ref]):
+                    sub = _load_included(r, base_dir, depth, included, problems)
+                    if isinstance(sub, list):
+                        out.extend(sub)
+                    elif sub is not None:
+                        out.append(sub)
+            else:
+                out.append(_resolve_includes(item, base_dir, depth, included, problems))
+        return out
+    return node
+
+
+def load_profile_yaml(path):
+    """Parse a profile YAML with !include resolved. Returns (doc, included_files, problems)."""
+    with open(path, "rb") as f:
+        data = f.read(4 * 1024 * 1024)
+    if contains_private_key(data):
+        raise ToolError("%s contains a private key" % path)
+    doc = parse_yaml(decode(data))
+    included, problems = [], []
+    doc = _resolve_includes(doc, os.path.dirname(path), 0, included, problems)
+    return doc, included, problems
 
 
 def walk_values(node, path=""):
@@ -884,7 +1073,10 @@ def summarize_profile(doc, config_path):
             refs.append((p, value))
     checked = []
     for p, value in refs:
-        if "://" in value or "$" in value:
+        if "://" in value or "$" in value or ".vault." in "." + p:
+            continue
+        # `path`/`file` are also used for Vault secret paths and in-profile keys like `oauth`.
+        if p.rsplit(".", 1)[-1] in ("path", "file") and not re.search(r"\.[A-Za-z0-9]{1,8}$", value):
             continue
         if os.path.isabs(value):
             candidates = [value]
@@ -969,6 +1161,18 @@ def _dechunk(body):
 # Tool implementations
 # --------------------------------------------------------------------------
 
+def find_registry_files():
+    """profiles.yml of the configurator (profile registry with configured flag and pid)."""
+    found = []
+    for root in (os.path.join(CONFIG.install_root, "sowa-config"), CONFIG.profile_storage):
+        if not os.path.isdir(root):
+            continue
+        for path in walk_files(root, max_depth=4, max_files=5000):
+            if os.path.basename(path) == "profiles.yml":
+                found.append(path)
+    return found[:5]
+
+
 def tool_sowa_overview(args):
     lines = ["SOWA read-only debug server %s" % SERVER_VERSION, ""]
     lines.append("Allowed roots:")
@@ -983,19 +1187,48 @@ def tool_sowa_overview(args):
     if kinds:
         lines.append("storage kinds:   %s" % ", ".join(kinds))
     lines.append("")
+    lines.append("Global logs:")
+    for name in GLOBAL_LOGS:
+        p = os.path.join(CONFIG.logs_root, name)
+        try:
+            st = os.stat(p)
+            lines.append("  %-40s %10s  %s" % (p, fmt_size(st.st_size), fmt_time(st.st_mtime)))
+        except OSError:
+            lines.append("  %-40s (missing)" % p)
+    lines.append("")
     profiles = discover_profiles()
     lines.append("Profiles (%d):" % len(profiles))
     for name, p in profiles.items():
         flags = []
+        if p.get("generated"):
+            flags.append("configured")
         if p.get("storage"):
-            flags.append("config")
+            flags.append("resources")
         if p.get("logs"):
             flags.append("logs")
         if p.get("run"):
             flags.append("run")
         if p.get("status_socket"):
             flags.append("status.sock")
+        pids = [f for f in _listdir(os.path.join(CONFIG.run_root, name)) if f.endswith(".pid")]
+        if pids:
+            flags.append("pid: %s" % ", ".join(pids[:5]))
         lines.append("  %-32s %s" % (name, ", ".join(flags)))
+    special = [os.path.join(CONFIG.profile_storage, "storage", "settings.yml")]
+    special += find_registry_files()
+    for sp in special:
+        if not os.path.isfile(sp) or is_denied_name(sp):
+            continue
+        try:
+            with open(sp, "rb") as f:
+                data = f.read(64 * 1024)
+        except OSError:
+            continue
+        if contains_private_key(data):
+            continue
+        lines.append("")
+        lines.append("%s:" % sp)
+        lines.extend("  " + l for l in redact(decode(data)).rstrip().splitlines()[:200])
     version_files = []
     for root in (CONFIG.install_root, CONFIG.sowa_root):
         for path in walk_files(root, max_depth=3, max_files=3000) if os.path.isdir(root) else []:
@@ -1032,12 +1265,33 @@ def tool_profile_info(args):
     info = profile_dirs(profile)
     out = collections.OrderedDict()
     out["profile"] = profile
+    out["generated_dirs"] = info.get("generated", [])
     out["storage_dirs"] = info.get("storage", [])
     out["log_dirs"] = info.get("logs", [])
     out["run_dirs"] = info.get("run", [])
     out["status_socket"] = info.get("status_socket")
+    for d in info.get("run", []):
+        pids = collections.OrderedDict()
+        for fn in _listdir(d):
+            if fn.endswith(".pid"):
+                try:
+                    with open(os.path.join(d, fn), "rb") as f:
+                        pid = decode(f.read(32)).strip()
+                    alive = pid.isdigit() and os.path.exists("/proc/%s" % pid)
+                    pids[fn] = "%s (%s)" % (pid, "running" if alive else "not running")
+                except OSError as e:
+                    pids[fn] = str(e)
+        if pids:
+            out["pid_files"] = pids
     configs = find_profile_configs(profile)
     out["config_files"] = configs
+    for d in info.get("generated", []):
+        gen = collections.OrderedDict()
+        for sub in ("system", "services"):
+            sd = os.path.join(d, sub)
+            if os.path.isdir(sd):
+                gen[sub] = [os.path.relpath(p, sd) for p in walk_files(sd, max_depth=3, max_files=500)][:200]
+        out["generated_files"] = gen
     resources = []
     for d in info.get("storage", []):
         for path in walk_files(d, max_depth=5, max_files=2000):
@@ -1045,6 +1299,16 @@ def tool_profile_info(args):
     out["storage_files"] = resources[:300]
     if len(resources) > 300:
         out["storage_files_truncated"] = len(resources)
+    evh = collections.OrderedDict()
+    for d in info.get("logs", []):
+        for dirpath, dirnames, _ in os.walk(d):
+            for stage in EVH_STAGES:
+                if stage in dirnames:
+                    sd = os.path.join(dirpath, stage)
+                    evh[os.path.relpath(sd, d)] = len(_listdir(sd))
+            dirnames[:] = [x for x in dirnames if x not in EVH_STAGES and not x.endswith("_mds")]
+    if evh:
+        out["evh_transaction_dirs"] = evh
     logs = []
     for f in profile_log_files(profile):
         try:
@@ -1059,20 +1323,21 @@ def tool_profile_info(args):
         main = configs[0]
         out["main_config"] = main
         try:
-            with open(main, "rb") as f:
-                text = decode(f.read(4 * 1024 * 1024))
-            doc = parse_yaml(text)
+            doc, included, inc_problems = load_profile_yaml(main)
             summary, problems = summarize_profile(doc, main)
+            if included:
+                out["included_files"] = included
             out["summary"] = summary
-            out["problems"] = problems
+            out["problems"] = inc_problems + problems
         except YamlError as e:
             out["summary_error"] = "YAML subset parser failed: %s (use get_profile_config for raw text)" % e
         except Exception as e:  # noqa
             out["summary_error"] = "cannot summarize: %s" % e
     else:
-        out["note"] = ("No YAML config found in profile storage. Use --extra-root to add the "
-                       "directory with source configs (for example the 'proxies' directory of sowacfg).")
-    return json.dumps(out, ensure_ascii=False, indent=2, default=str)
+        out["note"] = ("No YAML config found. sowa-config takes the source YAML from any directory "
+                       "(--config path/profile.yml); add that directory with --extra-root, for "
+                       "example the 'proxies' directory of sowacfg.")
+    return redact(json.dumps(out, ensure_ascii=False, indent=2, default=str))
 
 
 def tool_get_profile_config(args):
@@ -1091,13 +1356,19 @@ def tool_get_profile_config(args):
         data = f.read(4 * 1024 * 1024)
     if looks_binary(data[:8192]):
         raise ToolError("%s looks like a binary file" % real)
+    ensure_no_private_key(real)
     text = redact(decode(data))
     header = "# file: %s\n" % real
     if len(configs) > 1 and not file_arg:
         header += "# other candidates: %s\n" % ", ".join(configs[1:10])
     if args.get("as_json"):
         try:
-            return header + json.dumps(parse_yaml(text), ensure_ascii=False, indent=2, default=str)
+            doc, included, problems = load_profile_yaml(real)
+            if included:
+                header += "# included: %s\n" % ", ".join(included)
+            for p in problems:
+                header += "# problem: %s\n" % p
+            return header + redact(json.dumps(doc, ensure_ascii=False, indent=2, default=str))
         except YamlError as e:
             header += "# YAML subset parser failed: %s; raw text follows\n" % e
     return header + text
@@ -1116,13 +1387,9 @@ def tool_list_directory(args):
     for dirpath, dirnames, filenames in os.walk(real, followlinks=False):
         rel_depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth
         dirnames.sort()
+        names = dirnames + filenames
         if rel_depth + 1 >= depth:
-            names = dirnames + filenames
-            dirnames_to_list = list(dirnames)
             dirnames[:] = []
-        else:
-            names = dirnames + filenames
-            dirnames_to_list = None
         for n in sorted(names):
             if pattern and not fnmatch.fnmatch(n, pattern):
                 if not os.path.isdir(os.path.join(dirpath, n)):
@@ -1133,7 +1400,6 @@ def tool_list_directory(args):
                 break
         if truncated:
             break
-        del dirnames_to_list
     lines = ["%s (depth=%d)" % (real, depth)]
     for e in entries:
         if "error" in e:
@@ -1160,6 +1426,7 @@ def tool_read_file(args):
         head = f.read(8192)
     if looks_binary(head):
         raise ToolError("%s looks like a binary file (%s)" % (real, fmt_size(st.st_size)))
+    ensure_no_private_key(real)
     lines = []
     read_bytes = 0
     lineno = 0
@@ -1192,6 +1459,7 @@ def tool_tail_file(args):
     with open_maybe_gzip(real) as f:
         if looks_binary(f.read(8192)):
             raise ToolError("%s looks like a binary file" % real)
+    ensure_no_private_key(real)
     if rx:
         lines, truncated = tail_lines(real, 200000, CONFIG.max_scan_bytes)
         lines = [l for l in lines if rx.search(l)][-n:]
@@ -1223,6 +1491,9 @@ def tool_search_logs(args):
             with open_maybe_gzip(path) as f:
                 if looks_binary(f.read(4096)):
                     continue
+            if file_has_private_key(path):
+                results.append("== %s: skipped, contains a private key" % path)
+                continue
             before = collections.deque(maxlen=context)
             after_left = 0
             file_hits = []
@@ -1258,7 +1529,25 @@ def tool_search_logs(args):
     return header + redact("\n".join(results))
 
 
+def modsecurity_key(msg):
+    """'ModSecurity: Access denied with code 403 (phase 2) rule 3553: COMODO WAF: ...' or None."""
+    if "ModSecurity:" not in msg:
+        return None
+    m = MODSEC_RE.search(msg)
+    action = re.sub(r"\d{4,}", "N", m.group(1).strip()) if m else ""
+    tags = dict(MODSEC_TAG_RE.findall(msg))
+    key = "ModSecurity: %s" % action
+    if tags.get("id"):
+        key += " rule %s" % tags["id"]
+    if tags.get("msg"):
+        key += ": %s" % tags["msg"]
+    return key[:300]
+
+
 def _normalize_message(msg):
+    ms = modsecurity_key(msg)
+    if ms:
+        return ms
     msg = re.sub(r", (client|server|request|upstream|host|referrer): .*$", "", msg)
     msg = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>", msg)
     msg = re.sub(r"\b[0-9a-fA-F]{16,}\b", "<hex>", msg)
@@ -1281,6 +1570,7 @@ def tool_log_error_summary(args):
         levels = collections.Counter()
         groups = collections.OrderedDict()
         unparsed = 0
+        modsec = 0
         first = last = None
         for line in iter_tail_lines(path, max_lines):
             if rx and not rx.search(line):
@@ -1293,7 +1583,10 @@ def tool_log_error_summary(args):
             ts, level, _, _, _, msg = m.groups()
             level = level.lower()
             levels[level] += 1
-            if level in LOG_LEVELS and LOG_LEVELS.index(level) < min_idx:
+            is_modsec = "ModSecurity:" in msg
+            if is_modsec:
+                modsec += 1
+            if not is_modsec and level in LOG_LEVELS and LOG_LEVELS.index(level) < min_idx:
                 continue
             first = first or ts
             last = ts
@@ -1306,12 +1599,13 @@ def tool_log_error_summary(args):
                 g["last"] = ts
                 g["example"] = line
         out.append("== %s" % path)
-        out.append("levels: %s; unparsed lines: %d; window: %s .. %s" % (
-            ", ".join("%s=%d" % kv for kv in sorted(levels.items())) or "none", unparsed,
+        out.append("levels: %s; ModSecurity events: %d; unparsed lines: %d; window: %s .. %s" % (
+            ", ".join("%s=%d" % kv for kv in sorted(levels.items())) or "none", modsec, unparsed,
             first or "-", last or "-"))
         top = sorted(groups.items(), key=lambda kv: -kv[1]["count"])[: int(args.get("top", 15))]
-        for (level, _), g in top:
-            out.append("  [%s] x%d  %s .. %s" % (level, g["count"], g["first"], g["last"]))
+        for (level, label), g in top:
+            out.append("  [%s] x%d  %s .. %s  %s" % (level, g["count"], g["first"], g["last"],
+                                                   label if label.startswith("ModSecurity") else ""))
             out.append("      %s" % g["example"][:1000])
         out.append("")
     return redact("\n".join(out))
@@ -1319,7 +1613,7 @@ def tool_log_error_summary(args):
 
 def tool_access_log_stats(args):
     max_lines = int(args.get("lines", 20000))
-    files = collect_log_targets(args, kinds=("access",))
+    files = collect_log_targets(args, kinds=("access", "mds"))
     if not files:
         raise ToolError("no access logs found")
     out = []
@@ -1415,7 +1709,8 @@ def tool_find_files(args):
                 with open_maybe_gzip(path) as f:
                     data = f.read(50 * 1024 * 1024)
                 scanned += len(data)
-                if looks_binary(data[:4096]) or not contains.search(decode(data)):
+                if looks_binary(data[:4096]) or contains_private_key(data) or \
+                        not contains.search(decode(data)):
                     continue
             except (OSError, EOFError, ValueError):
                 continue
@@ -1430,16 +1725,101 @@ def tool_find_files(args):
 def tool_validate_yaml(args):
     real = resolve_path(args["path"])
     require_regular_file(real)
-    with open(real, "rb") as f:
-        text = decode(f.read(4 * 1024 * 1024))
     try:
-        doc = parse_yaml(text)
+        doc, included, inc_problems = load_profile_yaml(real)
     except YamlError as e:
         return "YAML subset parser error: %s\n(parser supports block style used by SOWA configs; " \
-               "anchors, tags and complex keys are not supported)" % e
+               "anchors and complex keys are not supported)" % e
     summary, problems = summarize_profile(doc, real) if isinstance(doc, dict) else ({}, [])
-    return json.dumps({"file": real, "parsed": True, "problems": problems, "summary": summary},
-                      ensure_ascii=False, indent=2, default=str)
+    return redact(json.dumps({"file": real, "parsed": True, "included_files": included,
+                              "problems": inc_problems + problems, "summary": summary},
+                             ensure_ascii=False, indent=2, default=str))
+
+
+def tool_find_request(args):
+    rid = args["request_id"].strip()
+    if not re.match(r"^[A-Za-z0-9._:@-]{3,128}$", rid):
+        raise ToolError("request_id may contain only letters, digits and . _ : @ - (3..128 chars)")
+    max_file_bytes = int(args.get("max_file_bytes", 65536))
+    if args.get("profile"):
+        tops = profile_dirs(args["profile"]).get("logs", [])
+    else:
+        tops = [os.path.join(CONFIG.logs_root, n) for n in _listdir(CONFIG.logs_root)
+                if os.path.isdir(os.path.join(CONFIG.logs_root, n))]
+    lifecycle = ("client_request", "upstream_request", "upstream_response", "client_response")
+    stage_order = dict((s, i) for i, s in enumerate(lifecycle))
+    tx_files = []
+    walked = 0
+    for top in tops:
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            dirnames.sort()
+            for fn in filenames:
+                walked += 1
+                if rid in fn:
+                    tx_files.append(os.path.join(dirpath, fn))
+            if walked > 500000:
+                break
+
+    def sort_key(p):
+        parent = os.path.basename(os.path.dirname(p))
+        try:
+            mtime = os.stat(p).st_mtime
+        except OSError:
+            mtime = 0
+        return (os.path.dirname(os.path.dirname(p)), stage_order.get(parent, 9), mtime, p)
+
+    out = ["# request %s: %d transaction file(s) (EVH stages, ModSecurity audit)" % (rid, len(tx_files))]
+    for p in sorted(tx_files, key=sort_key)[: int(args.get("max_files", 20))]:
+        if is_denied_name(p) or file_has_private_key(p):
+            out.append("== %s: skipped (protected)" % p)
+            continue
+        try:
+            st = os.stat(p)
+            with open_maybe_gzip(p) as f:
+                data = f.read(max_file_bytes + 1)
+        except (OSError, EOFError, ValueError) as e:
+            out.append("== %s: %s" % (p, e))
+            continue
+        parent = os.path.basename(os.path.dirname(p))
+        stage = parent if parent in EVH_STAGES else ("modsecurity" if "_mds" in p else "file")
+        out.append("== [%s] %s  %s  %s" % (stage, p, fmt_size(st.st_size), fmt_time(st.st_mtime)))
+        if looks_binary(data[:4096]):
+            out.append("(binary content)")
+            continue
+        text = decode(data[:max_file_bytes])
+        if text.lstrip().startswith("{"):
+            try:
+                text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+            except ValueError:
+                pass
+        out.append(redact(text))
+        if len(data) > max_file_bytes:
+            out.append("... truncated at %d bytes" % max_file_bytes)
+    if args.get("search_logs", True):
+        matches = []
+        scanned = 0
+        rx = re.compile(re.escape(rid))
+        for top in tops:
+            for path in walk_log_dir(top):
+                if not path.endswith((".log", ".debug")) or is_denied_name(path):
+                    continue
+                try:
+                    with open(path, "rb") as f:
+                        for lineno, raw in enumerate(f, 1):
+                            scanned += len(raw)
+                            if rid.encode() in raw:
+                                line = decode(raw).rstrip("\r\n")
+                                if rx.search(line):
+                                    matches.append("%s:%d: %s" % (path, lineno, line[:2000]))
+                            if len(matches) >= 100 or scanned > CONFIG.max_scan_bytes:
+                                break
+                except OSError:
+                    continue
+        out.append("")
+        out.append("# %d line(s) mentioning %s in access/error/main logs (scanned %s)" % (
+            len(matches), rid, fmt_size(scanned)))
+        out.append(redact("\n".join(matches)))
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -1476,8 +1856,9 @@ TOOLS = [
     {
         "name": "profile_info",
         "title": "Profile details",
-        "description": "Everything about one profile: directories, config files, schemes and other "
-                       "resources, log files, status socket, parsed config summary (services, ports, "
+        "description": "Everything about one profile: generated dir /sowa/<profile>, resources in "
+                       "profile_storage, config files, log files, EVH transaction dirs, pid files, "
+                       "status socket, parsed config summary with !include resolved (services, ports, "
                        "upstreams, validators) and detected problems such as missing schema files.",
         "inputSchema": _obj({"profile": P_PROFILE}, ["profile"]),
         "handler": tool_profile_info,
@@ -1535,9 +1916,10 @@ TOOLS = [
     {
         "name": "search_logs",
         "title": "Search logs",
-        "description": "Regex search over the logs of a profile (/sowalogs/<profile>/...) or over a "
-                       "file/directory. Newest files first. Use it to follow a request id, client IP, "
-                       "URL or error text.",
+        "description": "Regex search over the logs of a profile (system/main_error.log, "
+                       "services/<type>/<id>_access|_error|_mds.log) or over a file/directory, e.g. "
+                       "/sowalogs/sowa-config.log. Newest files first. Per-request EVH/ModSecurity "
+                       "files are skipped unless 'path' points into them; use find_request for those.",
         "inputSchema": _obj({
             "pattern": {"type": "string", "maxLength": 1000, "description": "Python regex"},
             "profile": P_PROFILE,
@@ -1554,8 +1936,10 @@ TOOLS = [
     {
         "name": "log_error_summary",
         "title": "Error log summary",
-        "description": "Summary of nginx-style error logs of a profile: counts per level and the most "
-                       "frequent error messages (grouped, with first/last time and an example).",
+        "description": "Summary of nginx-style error logs of a profile (or of a path such as "
+                       "/sowalogs/sowa-nginx.log): counts per level and the most frequent messages "
+                       "with first/last time and an example. ModSecurity events are grouped by rule "
+                       "id and always included, they are often logged at [info].",
         "inputSchema": _obj({
             "profile": P_PROFILE,
             "path": P_PATH,
@@ -1614,10 +1998,26 @@ TOOLS = [
     {
         "name": "check_profile_yaml",
         "title": "Check profile YAML",
-        "description": "Parse a SOWA YAML file and report problems: missing schema/certificate files, "
-                       "unknown upstream groups, duplicated ports. Nothing is applied.",
+        "description": "Parse a SOWA YAML file with !include resolved and report problems: missing "
+                       "schema/certificate files, unknown upstream groups, duplicated ports, broken "
+                       "includes. Nothing is applied.",
         "inputSchema": _obj({"path": P_PATH}, ["path"]),
         "handler": tool_validate_yaml,
+    },
+    {
+        "name": "find_request",
+        "title": "Find request",
+        "description": "Everything about one request by its id (request_id / unique_id): EVH "
+                       "transaction logs client_request, upstream_request, upstream_response, "
+                       "client_response, ModSecurity audit records, and lines in access/error logs.",
+        "inputSchema": _obj({
+            "request_id": {"type": "string", "maxLength": 128},
+            "profile": P_PROFILE,
+            "search_logs": {"type": "boolean", "default": True},
+            "max_files": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+            "max_file_bytes": {"type": "integer", "minimum": 1024, "maximum": 4194304, "default": 65536},
+        }, ["request_id"]),
+        "handler": tool_find_request,
     },
 ]
 
@@ -1717,8 +2117,10 @@ def server_info():
 
 INSTRUCTIONS = (
     "Read-only access to Platform V SOWA files. Start with sowa_overview, then profile_info "
-    "for a profile. Use log_error_summary / access_log_stats for a quick picture and "
-    "search_logs / tail_file to dig into concrete requests. No tool can change anything."
+    "for a profile. Use log_error_summary / access_log_stats for a quick picture, "
+    "search_logs / tail_file to dig into logs and find_request to follow one request through "
+    "EVH and ModSecurity records. Global logs: /sowalogs/sowa-config.log (configurator), "
+    "sowa-nginx.log, sowa-mds.log. No tool can change anything."
 )
 
 
@@ -2045,6 +2447,49 @@ def self_test():
         with gzip.open(acc_log + ".1.gz", "wb") as f:
             f.write(b'10.0.0.2 - - [09/Dec/2026:07:00:00 +0300] "GET /old HTTP/1.1" 502 0 "-" "-"\n')
 
+        # Layout from the SOWA 6.1 administration/developer guides.
+        gen = os.path.join(sowa, "evh_profile")
+        for sub in ("system", "services/service_http_proxy_api", "cert/private/api", "common/json"):
+            os.makedirs(os.path.join(gen, sub))
+        with open(os.path.join(gen, "cert", "private", "api", "server.pem"), "w") as f:
+            f.write("-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n")
+        with open(os.path.join(gen, "system", "sowa.conf"), "w") as f:
+            f.write("worker_processes 1;\n")
+        with open(os.path.join(gen, "system", "bundle.txt"), "w") as f:
+            f.write("cert\n-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n")
+        src = os.path.join(tmp, "proxies")
+        os.makedirs(os.path.join(src, "services"))
+        with open(os.path.join(src, "evh.yml"), "w") as f:
+            f.write("profile: evh_profile\nversion: 2.0.3\nsystem:\n  wrk_count: 1\n"
+                    "service:\n  !include: services/api.yml\n")
+        with open(os.path.join(src, "services", "api.yml"), "w") as f:
+            f.write("service_http_proxy:\n  - id: api\n    url: ^/api\n    listen:\n      - port: 9443\n"
+                    "    upstream_group_id: g1\n    upstream_groups:\n      - id: g1\n        servers:\n"
+                    "          - server: 10.1.1.1:8080\n")
+        elog = os.path.join(logs, "evh_profile")
+        svc = os.path.join(elog, "services", "service_http_proxy")
+        for stage in EVH_STAGES:
+            os.makedirs(os.path.join(svc, "api", stage))
+            with open(os.path.join(svc, "api", stage, "req-42.log"), "w") as f:
+                f.write('{"stage": "%s", "headers": {"Authorization": "Bearer zzz"}}\n' % stage)
+        os.makedirs(os.path.join(svc, "api_mds", "20261210"))
+        with open(os.path.join(svc, "api_mds", "20261210", "20261210-070000-req-42"), "w") as f:
+            f.write('{"transaction": {"unique_id": "req-42"}}\n')
+        os.makedirs(os.path.join(elog, "system"))
+        with open(os.path.join(elog, "system", "main_error.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [notice] 1#1: start worker processes\n")
+        with open(os.path.join(svc, "api_error.log"), "w") as f:
+            for i in range(3):
+                f.write('2026/12/10 07:00:0%d [info] 30085#30085: *3%d [client unix:] ModSecurity: '
+                        'Access denied with code 403 (phase 2). Matched "Operator `Rx\'" [file "/x"] '
+                        '[id "3553"] [msg "COMODO WAF: SQLmap attack detected"] [unique_id "req-4%d"], '
+                        'client: unix:, server: localhost, request: "POST /api HTTP/1.1"\n' % (i, i, i))
+        with open(os.path.join(svc, "api_access.log"), "w") as f:
+            f.write('10.0.0.9 - - [10/Dec/2026:07:00:00 +0300] "POST /api HTTP/1.1" 403 0 "-" "-" req-42\n')
+        with open(os.path.join(logs, "sowa-config.log"), "w") as f:
+            f.write("ERROR: Failed to configure profile: File \"/sowa/profile_storage/custom/p/x.yml\" "
+                    "does not exist!\n")
+
         sock_path = os.path.join(run, "json_validation", "service_profile_status.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(sock_path)
@@ -2065,7 +2510,7 @@ def self_test():
         global CONFIG
         ns = build_parser().parse_args([
             "--sowa-root", sowa, "--logs-root", logs, "--run-root", run,
-            "--install-root", os.path.join(tmp, "usr-local-sowa")])
+            "--install-root", os.path.join(tmp, "usr-local-sowa"), "--extra-root", src])
         CONFIG = Config(ns)
 
         failures = []
@@ -2153,6 +2598,40 @@ def self_test():
         r, s = call26("read_file", {"path": err_log, "unknown": 1})
         check("unknown argument rejected", s == 400 or r.get("error", {}).get("code") == ERR_INVALID_PARAMS,
               str(r))
+        r, s = call26("read_file", {"path": os.path.join(gen, "cert", "private", "api", "server.pem")})
+        check("cert/private denied", r["result"]["isError"] and "protected" in text(r), text(r))
+        r, s = call26("read_file", {"path": os.path.join(gen, "system", "bundle.txt")})
+        check("private key content denied", r["result"]["isError"] and "private key" in text(r), text(r))
+        r, s = call26("search_logs", {"path": os.path.join(gen, "system"), "pattern": "MII"})
+        check("search skips private key file", "MIIE" not in text(r), text(r))
+        r, s = call26("read_file", {"path": os.path.join(gen, "system", "sowa.conf")})
+        check("generated config readable", "worker_processes" in text(r), text(r))
+        r, s = call26("sowa_overview", {})
+        t = text(r)
+        check("overview generated + global logs", "evh_profile" in t and "configured" in t
+              and "sowa-config.log" in t, t)
+        r, s = call26("profile_info", {"profile": "evh_profile"})
+        t = text(r)
+        check("profile_info resolves !include", "9443" in t and "api.yml" in t and "10.1.1.1:8080" in t, t)
+        check("profile_info EVH dirs", "client_request" in t and "evh_transaction_dirs" in t, t)
+        check("profile_info no transaction files in log list", "req-42" not in t, t)
+        r, s = call26("check_profile_yaml", {"path": os.path.join(src, "evh.yml")})
+        check("check_profile_yaml include", "api.yml" in text(r) and "service_http_proxy" in text(r), text(r))
+        r, s = call26("log_error_summary", {"profile": "evh_profile"})
+        t = text(r)
+        check("modsecurity grouped at info", "x3" in t and "rule 3553" in t and "SQLmap" in t, t)
+        r, s = call26("find_request", {"request_id": "req-42"})
+        t = text(r)
+        check("find_request EVH order", t.find("[client_request]") < t.find("[upstream_request]")
+              < t.find("[upstream_response]") < t.find("[client_response]") and "[modsecurity]" in t, t)
+        check("find_request logs + redaction", "api_access.log" in t and "zzz" not in t, t)
+        r, s = call26("find_request", {"request_id": "../etc"})
+        check("find_request rejects bad id", r["result"]["isError"], text(r))
+        r, s = call26("log_error_summary", {"path": os.path.join(logs, "sowa-config.log")})
+        check("global log readable", "unparsed lines: 1" in text(r), text(r))
+        doc = parse_yaml("s:\n  p:\n  !include: a.yml\n  - id: b\n  q:\n  !include: c.yml\n  m: 1\n")
+        check("yaml !include in sequence", doc == {"s": {"p": [{"!include": "a.yml"}, {"id": "b"}],
+                                                         "q": [{"!include": "c.yml"}], "m": 1}}, str(doc))
         doc = parse_yaml("a:\n- x\n- y: 1\n  z: [1, 'b']\nb: |\n  line1\n  line2\nc: \"q: x\"\n")
         check("yaml subset", doc == {"a": ["x", {"y": 1, "z": [1, "b"]}], "b": "line1\nline2", "c": "q: x"},
               str(doc))
