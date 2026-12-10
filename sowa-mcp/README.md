@@ -9,210 +9,25 @@ MCP-сервер для отладки **Platform V SOWA**. С его помощ
 
 ## Запуск
 
-### 1. Положить файл на сову
-
-Нужен только `sowa_mcp.py`. Его можно положить куда угодно, например в домашний каталог.
-
 ```bash
-scp sowa_mcp.py user@sowa-host:~/sowa_mcp.py
-ssh user@sowa-host
+python3 sowa_mcp.py
 ```
 
-Если `scp` недоступен, содержимое файла можно вставить через `cat > ~/sowa_mcp.py` и завершить ввод по `Ctrl+D`.
+Обязательных аргументов нет: каталоги совы сервер находит сам. Если `python3` нет, используйте `/usr/libexec/platform-python`.
 
-### 2. Проверить Python
-
-Нужен Python 3.6 или новее. Подойдёт любой из этих вариантов:
+HTTP вместо stdio:
 
 ```bash
-python3 --version
-/usr/libexec/platform-python --version   # RHEL / SberLinux 8: есть всегда, даже если python3 не установлен
+python3 sowa_mcp.py --http --token <токен>
 ```
 
-Дальше в примерах используется `python3`. Если его нет, подставьте `/usr/libexec/platform-python`.
-
-### 3. Проверить на месте
-
-```bash
-python3 ~/sowa_mcp.py --version
-python3 ~/sowa_mcp.py --self-test        # тест во временном каталоге, должен закончиться строкой ALL OK
-```
-
-Затем посмотрите, что сервер видит на этой сове. Это обычный запрос по stdio, ничего на сове не меняется:
-
-```bash
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sowa_overview","arguments":{}}}' \
-  | python3 ~/sowa_mcp.py
-```
-
-В ответе будут найденные корни, профили и логи. Если какого-то каталога не хватает, добавьте его через `--extra-root /путь`.
-
-### 4. От какого пользователя запускать
-
-Серверу нужны только права на чтение каталогов совы (`/sowa`, `/sowalogs`, `sowacfg` и т. д.). Права на запись не нужны.
-- Удобнее всего запускать от пользователя, у которого уже есть доступ к логам, например `sowacfg` или служебной учётной записи из группы, владеющей `/sowalogs`.
-- Запускать от root не обязательно. Если каких-то прав не хватает, сервер просто не увидит эти файлы и сообщит `Permission denied` для конкретного пути.
-
-```bash
-id                                 # в каких вы группах
-ls -ld /sowa /sowalogs /sowarun    # кому принадлежат каталоги
-```
-
-### 5. Выбрать способ подключения
-
-#### Вариант А: stdio через ssh (рекомендуется)
-
-Ничего не нужно держать запущенным и не нужно открывать порты. Клиент сам заходит по ssh и запускает сервер на время сессии. Нужен вход по ssh-ключу без пароля, потому что клиент не умеет вводить пароль.
-
-Сначала проверьте, что вход работает без вопросов:
-
-```bash
-ssh -o BatchMode=yes user@sowa-host python3 ~/sowa_mcp.py --version
-```
-
-Cursor (`~/.cursor/mcp.json` или `.cursor/mcp.json` в проекте):
+Подключение в Cursor (`.cursor/mcp.json`) по ssh:
 
 ```json
-{
-  "mcpServers": {
-    "sowa": {
-      "command": "ssh",
-      "args": ["-T", "-o", "BatchMode=yes", "user@sowa-host",
-               "python3", "/home/user/sowa_mcp.py"]
-    }
-  }
-}
+{ "mcpServers": { "sowa": { "command": "ssh", "args": ["-T", "user@sowa-host", "python3", "/path/sowa_mcp.py"] } } }
 ```
 
-Claude Code:
-
-```bash
-claude mcp add sowa -- ssh -T -o BatchMode=yes user@sowa-host python3 /home/user/sowa_mcp.py
-```
-
-Claude Desktop (`claude_desktop_config.json`): тот же блок `mcpServers`, что и для Cursor.
-
-Параметры сервера дописываются в конец команды, например `"--extra-root", "/data/proxies", "--no-status"`.
-
-Если вход идёт через jump-хост, добавьте `-J user@bastion` в `args` или настройте `ProxyJump` в `~/.ssh/config`.
-
-#### Вариант Б: HTTP через ssh-туннель
-
-Сервер работает на сове постоянно и слушает только `127.0.0.1`. Снаружи порт не виден, а доступ идёт через туннель.
-
-На сове:
-
-```bash
-SOWA_MCP_TOKEN='длинный-случайный-токен' python3 ~/sowa_mcp.py --http --port 8765
-```
-
-На своей машине:
-
-```bash
-ssh -N -L 8765:127.0.0.1:8765 user@sowa-host
-```
-
-В клиенте:
-
-```json
-{
-  "mcpServers": {
-    "sowa": {
-      "url": "http://127.0.0.1:8765/mcp",
-      "headers": { "Authorization": "Bearer длинный-случайный-токен" }
-    }
-  }
-}
-```
-
-#### Вариант В: HTTP напрямую по сети
-
-Используйте его, только если туннель невозможен. Обязательно задайте токен и откройте порт только для нужных адресов.
-
-```bash
-SOWA_MCP_TOKEN='длинный-случайный-токен' python3 ~/sowa_mcp.py --http --host 0.0.0.0 --port 8765
-```
-
-Адрес для клиента: `http://sowa-host:8765/mcp`, заголовок `Authorization: Bearer <токен>`. Токен лучше передавать через переменную окружения: аргумент `--token` виден другим пользователям в `ps`.
-
-Трафик при этом не шифруется: TLS сервер не поддерживает, так как не использует сторонних библиотек. Поэтому в общей сети лучше вариант Б.
-
-### 6. Держать HTTP-сервер запущенным
-
-Самый простой способ — в tmux или screen:
-
-```bash
-tmux new -s sowa-mcp
-SOWA_MCP_TOKEN='...' python3 ~/sowa_mcp.py --http --port 8765
-# отсоединиться: Ctrl+B, затем D; вернуться: tmux attach -t sowa-mcp
-```
-
-Или через nohup:
-
-```bash
-SOWA_MCP_TOKEN='...' nohup python3 ~/sowa_mcp.py --http --port 8765 >> ~/sowa_mcp.log 2>&1 &
-```
-
-Или пользовательским сервисом systemd. Для этого нужен `loginctl enable-linger` или помощь администратора. Файл `~/.config/systemd/user/sowa-mcp.service`:
-
-```ini
-[Unit]
-Description=sowa-mcp (read-only MCP server for SOWA)
-
-[Service]
-Environment=SOWA_MCP_TOKEN=длинный-случайный-токен
-ExecStart=/usr/bin/python3 %h/sowa_mcp.py --http --port 8765
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user daemon-reload && systemctl --user enable --now sowa-mcp
-journalctl --user -u sowa-mcp -f
-```
-
-Сервер пишет журнал запросов в stderr. Ответы по протоколу идут только в stdout, в stdio-режиме журнал их не засоряет.
-
-### 7. Проверить HTTP-сервер curl'ом
-
-```bash
-TOKEN='длинный-случайный-токен'
-
-# старый протокол (2025-11-25)
-curl -s http://127.0.0.1:8765/mcp \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
-
-# MCP 2026-07-28: вызов инструмента
-curl -s http://127.0.0.1:8765/mcp \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: list_profiles' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_profiles","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
-```
-
-Без токена или с неверным токеном сервер отвечает `401`.
-
-Для ручной проверки удобен MCP Inspector: `npx @modelcontextprotocol/inspector`. В нём выберите транспорт Streamable HTTP, адрес `http://127.0.0.1:8765/mcp` и заголовок `Authorization`. Если Inspector подключается напрямую из браузера, а не через свой прокси, запустите сервер с `--allow-origin http://localhost:6274`.
-
-### 8. Если что-то не так
-
-| Симптом | Что сделать |
-|---|---|
-| `python3: command not found` | Запустите через `/usr/libexec/platform-python`. |
-| Клиент «висит» при подключении по ssh | Проверьте `ssh -o BatchMode=yes user@host true`: вход должен идти по ключу, без пароля и без вопроса о fingerprint. |
-| В выводе по stdio посторонний текст, клиент ругается на JSON | Это `.bashrc` или `motd` пишет в stdout при входе. Уберите вывод для неинтерактивных сессий или вызовите `bash --noprofile --norc -c '...'`. |
-| `Address already in use` | Порт занят, укажите другой `--port`. |
-| `401` | Токен в клиенте не совпадает с `SOWA_MCP_TOKEN`. |
-| `403` | Запрос пришёл с заголовком `Origin` из браузера. Разрешите его через `--allow-origin`. |
-| Профиль не найден | Посмотрите `sowa_overview`: какие корни найдены и не стоит ли пометка `TRUNCATED`. Добавьте каталог через `--extra-root`, при необходимости увеличьте `--max-depth` или `--max-index-files`. |
-| `Permission denied` для файла | Пользователю, от которого запущен сервер, не хватает прав на чтение этого пути. |
-| `profile_status` не отвечает | У профиля нет сокета статуса. Передайте `port` его статус-сервиса или отключите инструмент через `--no-status`. |
+Остальные параметры описаны в разделе [Параметры](#параметры).
 
 ## Инструменты
 
