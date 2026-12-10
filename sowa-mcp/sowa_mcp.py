@@ -18,27 +18,27 @@ Transports:
   * stdio (default): newline-delimited JSON-RPC on stdin/stdout.
   * Streamable HTTP: POST only, JSON responses, no SSE, no sessions.
 
-Default roots (SOWA 6.1 mount points, see the administration and developer guides):
-  /sowa              /sowa/<profile>/{system,services,common,public}  generated profile
-                     /sowa/profile_storage/custom/<profile>/           profile resources
-                     /sowa/profile_storage/storage/settings.yml        configurator timeouts
-                     /sowa/backup/<profile>/                           config backups
-  /sowalogs          sowa-config.log, sowa-nginx.log, sowa-mds.log     global logs
-                     <profile>/system/main_error.log                   profile log
-                     <profile>/services/<type>/<id>_access.log|_error.log|_mds.log
-                     <profile>/services/<type>/<id>/<stage>/<request_id>.log   EVH logs
-                     <profile>/services/<type>/<id>_mds/...            ModSecurity audit
-  /sowarun           /sowarun/<profile>/  temp files, pid files, unix sockets
-  /usr/local/sowa    installed product
+Where things are looked up (nothing about nesting is hardcoded, every root is
+walked up to --max-depth, per-request directories are counted but not listed):
+  --cfg-root   home of user sowacfg, /sowacfg   profile configs: any YAML with a
+                                                top-level "profile: <name>"; profile
+                                                directories: any dir named <name>
+  --logs-root  /sowalogs                        log dirs named <name> at any depth;
+                                                dirs with system/ or services/ and
+                                                top-level log dirs without a known
+                                                profile are reported as guessed profiles
+  --sowa-root  /sowa                            generated profiles (<name>/system/sowa.conf)
+  --run-root   /sowarun                         pid files and unix sockets
+  --extra-root ...                              anything else that may be read
 
-/sowa/<profile>/cert/private and any file containing a PEM private key are never
+Any cert/private directory and any file containing a PEM private key are never
 returned.
 
 Examples:
   python3 sowa_mcp.py                                   # stdio
   python3 sowa_mcp.py --http --port 8765                # http://127.0.0.1:8765/mcp
   SOWA_MCP_TOKEN=secret python3 sowa_mcp.py --http --host 0.0.0.0
-  python3 sowa_mcp.py --extra-root /home/sowacfg/proxies --no-status
+  python3 sowa_mcp.py --cfg-root /home/sowacfg --logs-root /sowalogs --no-status
   python3 sowa_mcp.py --self-test
 """
 
@@ -66,7 +66,7 @@ except ImportError:  # pragma: no cover
     sys.exit(1)
 
 SERVER_NAME = "sowa-mcp"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 PROTOCOL_2026 = "2026-07-28"
 STATELESS_VERSIONS = [PROTOCOL_2026]
@@ -96,8 +96,6 @@ DENY_DIR_NAMES = ["private"]
 PRIVATE_KEY_MARKER = b"PRIVATE KEY-----"
 
 EVH_STAGES = ("client_request", "client_response", "upstream_request", "upstream_response")
-GLOBAL_LOGS = ("sowa-config.log", "sowa-nginx.log", "sowa-mds.log")
-SOWA_NON_PROFILE_DIRS = ("profile_storage", "backup", "distrib", "lost+found")
 
 SECRET_KEY_RE = re.compile(
     r"(?i)(\b[\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"
@@ -126,15 +124,38 @@ LOG_LEVELS = ["debug", "info", "notice", "warn", "error", "crit", "alert", "emer
 # Configuration
 # --------------------------------------------------------------------------
 
+def default_cfg_roots():
+    found = []
+    try:
+        import pwd
+        found.append(pwd.getpwnam("sowacfg").pw_dir)
+    except (ImportError, KeyError):
+        pass
+    found += ["/sowacfg", "/home/sowacfg"]
+    out = []
+    for p in found:
+        if p and os.path.isdir(p) and os.path.realpath(p) not in [os.path.realpath(x) for x in out]:
+            out.append(p)
+    return out or ["/home/sowacfg"]
+
+
+def _split_paths(value):
+    return [x for x in (value or "").split(":") if x]
+
+
 class Config(object):
     def __init__(self, args):
+        self.cfg_roots = [os.path.abspath(p) for p in (args.cfg_root or default_cfg_roots())]
+        self.logs_roots = [os.path.abspath(p) for p in (args.logs_root or ["/sowalogs"])]
         self.sowa_root = os.path.abspath(args.sowa_root)
-        self.logs_root = os.path.abspath(args.logs_root)
         self.run_root = os.path.abspath(args.run_root)
         self.install_root = os.path.abspath(args.install_root)
-        self.profile_storage = os.path.join(self.sowa_root, "profile_storage")
         self.extra_roots = [os.path.abspath(p) for p in (args.extra_root or [])]
-        roots = [self.sowa_root, self.logs_root, self.run_root, self.install_root]
+        # Places where profile configs/resources may live; logs are searched in logs_roots.
+        self.profile_roots = self.cfg_roots + [self.sowa_root] + self.extra_roots
+        self.max_depth = args.max_depth
+        self.max_index_files = args.max_index_files
+        roots = self.cfg_roots + self.logs_roots + [self.sowa_root, self.run_root, self.install_root]
         roots += self.extra_roots
         self.roots = []
         for r in roots:
@@ -234,7 +255,8 @@ def resolve_path(path, must_exist=True):
         raise ToolError("path contains NUL byte")
     p = path.strip()
     if not os.path.isabs(p):
-        p = os.path.join(CONFIG.sowa_root, p)
+        candidates = [os.path.join(r, p) for r in CONFIG.roots]
+        p = next((c for c in candidates if os.path.lexists(c)), candidates[0])
     real = os.path.realpath(p)
     if not any(_under(real, r) for r in CONFIG.roots):
         raise ToolError(
@@ -662,44 +684,261 @@ def _listdir(path):
         return []
 
 
-def discover_profiles():
-    """Map profile name -> where it was seen (storage kind, logs, run dir)."""
+PROFILE_LINE_RE = re.compile(r"(?m)^profile:[ \t]*[\"']?([A-Za-z0-9_.@-]+)[\"']?[ \t]*(?:#.*)?$")
+LOG_FILE_RE = re.compile(r"(?i)(\.(log|debug|err|out)(\.\d+)?(\.gz)?$|\.log[._-]|_log$)")
+# Directory names that are part of a profile layout, never a profile name by themselves.
+STRUCTURAL_DIRS = frozenset(EVH_STAGES) | frozenset([
+    "system", "services", "service", "common", "cert", "certs", "public", "private", "ca",
+    "trusted", "logs", "log", "tmp", "temp", "schemes", "schemas", "custom", "storage",
+    "profile_storage", "backup", "restored", "distrib", "lost+found", "archive", "old",
+    "sowa", "sowalogs", "sowacfg", "sowarun", "proxies", "json", "xml", "lua", "conf",
+    "service_http_proxy", "service_main_proxy", "service_tcp_proxy", "service_udp_proxy",
+    "service_http_server", "service_grpc_proxy",
+])
+LOG_LAYOUT_MARKERS = frozenset(["system", "services", "service"])
+SKIP_DIRS = frozenset([".git", "__pycache__", "lost+found", "node_modules", ".cache"])
+TRANSACTION_DIR_FILES = 2000
+INDEX_TTL = 30.0
+MAX_CONFIG_BYTES = 4 * 1024 * 1024
+
+_index_lock = threading.Lock()
+_index_cache = {"time": 0.0, "data": None}
+
+
+def _is_transaction_dir_name(name):
+    return name in EVH_STAGES or name.endswith("_mds")
+
+
+def _inside(path, dirs):
+    return any(_under(path, d) for d in dirs)
+
+
+def _topmost(dirs):
+    out = []
+    for d in sorted(set(dirs), key=lambda x: (x.count(os.sep), x)):
+        if not _inside(d, out):
+            out.append(d)
+    return out
+
+
+def _index_walk(top, budget):
+    """Bounded os.walk: depth limit, global file budget, protected and per-request dirs pruned."""
+    top_depth = top.rstrip(os.sep).count(os.sep)
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        depth = dirpath.count(os.sep) - top_depth
+        keep, tx = [], []
+        for d in sorted(dirnames):
+            full = os.path.join(dirpath, d)
+            if d in SKIP_DIRS or is_denied_name(full) or d.lower() in DENY_DIR_NAMES:
+                continue
+            (tx if _is_transaction_dir_name(d) else keep).append(d)
+        dirnames[:] = keep if depth < CONFIG.max_depth else []
+        budget["left"] -= len(filenames) + 1
+        if budget["left"] < 0:
+            budget["truncated"] = True
+            return
+        yield dirpath, dirnames, tx, filenames, depth
+
+
+def _yaml_profile_name(path):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
+            return None
+        with open(path, "rb") as f:
+            head = f.read(16384)
+    except OSError:
+        return None
+    if contains_private_key(head):
+        return None
+    m = PROFILE_LINE_RE.search(decode(head))
+    return m.group(1) if m else None
+
+
+def build_index():
+    """Find profiles by content, not by fixed paths.
+
+    * profile config: any YAML under the profile roots (sowacfg, /sowa, --extra-root), at any
+      depth, with a top-level `profile: <name>` line;
+    * profile directories: directories named exactly like the profile, at any depth;
+    * profile logs: directories under the logs roots named like the profile, at any depth;
+      directories that look like a SOWA log tree (system/, services/) or top-level log
+      directories with no known profile are reported as profiles guessed from logs;
+    * per-request directories (EVH stages, *_mds, very large dirs) are counted, not listed.
+    """
+    budget = {"left": CONFIG.max_index_files, "truncated": False}
+    started = time.time()
+    configs = collections.OrderedDict()
+    named_dirs = {}
+    side_logs = []
+    sockets, pids, special = [], [], []
+    generated = set()
+    seen_roots = []
+    for root in CONFIG.profile_roots + [CONFIG.run_root]:
+        real_root = os.path.realpath(root)
+        if not os.path.isdir(real_root) or _inside(real_root, seen_roots):
+            continue
+        seen_roots.append(real_root)
+        for dirpath, dirnames, tx, filenames, depth in _index_walk(root, budget):
+            if depth > 0:
+                named_dirs.setdefault(os.path.basename(dirpath), []).append(dirpath)
+            if len(filenames) > TRANSACTION_DIR_FILES:
+                continue
+            for fn in filenames:
+                path = os.path.join(dirpath, fn)
+                low = fn.lower()
+                if is_denied_name(path):
+                    continue
+                if low.endswith(".sock"):
+                    sockets.append(path)
+                elif low.endswith(".pid"):
+                    pids.append(path)
+                elif low in ("profiles.yml", "profiles.yaml", "settings.yml", "settings.yaml"):
+                    special.append(path)
+                elif low.endswith((".yml", ".yaml")):
+                    name = _yaml_profile_name(path)
+                    if name:
+                        configs.setdefault(name, []).append(path)
+                elif LOG_FILE_RE.search(fn):
+                    side_logs.append(path)
+                elif fn == "sowa.conf" and os.path.basename(dirpath) == "system" and depth > 1:
+                    name = os.path.basename(os.path.dirname(dirpath))
+                    if check_name_ok(name):
+                        generated.add(name)
+
+    log_dirs = []
+    log_files = []
+    transactions = []
+    for root in CONFIG.logs_roots:
+        real_root = os.path.realpath(root)
+        if not os.path.isdir(real_root) or real_root in seen_roots:
+            continue
+        seen_roots.append(real_root)
+        for dirpath, dirnames, tx, filenames, depth in _index_walk(root, budget):
+            transactions.extend(os.path.join(dirpath, d) for d in tx)
+            if len(filenames) > TRANSACTION_DIR_FILES:
+                transactions.append(dirpath)
+                continue
+            log_dirs.append((dirpath, frozenset(dirnames) | frozenset(tx), depth))
+            for fn in filenames:
+                if LOG_FILE_RE.search(fn) and not is_denied_name(os.path.join(dirpath, fn)):
+                    log_files.append(os.path.join(dirpath, fn))
+
     profiles = collections.OrderedDict()
 
-    def add(name, key, value):
-        p = profiles.setdefault(name, {"name": name})
-        p.setdefault(key, [])
-        if value not in p[key]:
-            p[key].append(value)
+    def prof(name):
+        if name not in profiles:
+            profiles[name] = collections.OrderedDict([
+                ("name", name), ("found_by", []), ("config_files", []), ("dirs", []),
+                ("log_dirs", []), ("log_files", []), ("status_socket", None),
+                ("sockets", []), ("pid_files", []),
+            ])
+        return profiles[name]
 
-    for kind in _listdir(CONFIG.profile_storage):
-        kdir = os.path.join(CONFIG.profile_storage, kind)
-        if not os.path.isdir(kdir) or kind == "storage":
-            continue
-        for name in _listdir(kdir):
-            if os.path.isdir(os.path.join(kdir, name)):
-                add(name, "storage", os.path.join(kdir, name))
-    for name in _listdir(CONFIG.sowa_root):
-        d = os.path.join(CONFIG.sowa_root, name)
-        if name in SOWA_NON_PROFILE_DIRS or not os.path.isdir(d) or os.path.islink(d):
-            continue
-        if any(os.path.isdir(os.path.join(d, sub)) for sub in ("system", "services")):
-            add(name, "generated", d)
-    for name in _listdir(CONFIG.logs_root):
-        if os.path.isdir(os.path.join(CONFIG.logs_root, name)):
-            add(name, "logs", os.path.join(CONFIG.logs_root, name))
-    for name in _listdir(CONFIG.run_root):
-        if os.path.isdir(os.path.join(CONFIG.run_root, name)):
-            add(name, "run", os.path.join(CONFIG.run_root, name))
+    for name in sorted(configs):
+        p = prof(name)
+        p["found_by"].append("config")
+        p["config_files"] = configs[name]
+    for name in sorted(generated):
+        p = prof(name)
+        p["found_by"].append("generated (system/sowa.conf)")
+
+    logs_by_name = {}
+    for dirpath, children, depth in log_dirs:
+        if depth > 0:
+            logs_by_name.setdefault(os.path.basename(dirpath), []).append(dirpath)
+    claimed = []
     for name, p in profiles.items():
-        sock = os.path.join(CONFIG.run_root, name, "service_profile_status.sock")
-        p["status_socket"] = sock if os.path.exists(sock) else None
-    return profiles
+        p["log_dirs"] = _topmost(logs_by_name.get(name, []))
+        claimed += p["log_dirs"]
+
+    def has_logs_below(d):
+        return any(_under(f, d) for f in log_files)
+
+    def guess(dirpath, how):
+        name = os.path.basename(dirpath)
+        if name in profiles and profiles[name]["log_dirs"]:
+            return
+        p = prof(name)
+        p["found_by"].append(how)
+        p["log_dirs"] = _topmost(logs_by_name.get(name, [dirpath]))
+        claimed.extend(p["log_dirs"])
+
+    for dirpath, children, depth in log_dirs:
+        name = os.path.basename(dirpath)
+        if depth == 0 or name in STRUCTURAL_DIRS or _inside(dirpath, claimed):
+            continue
+        if children & LOG_LAYOUT_MARKERS and check_name_ok(name):
+            guess(dirpath, "log layout")
+    for dirpath, children, depth in log_dirs:
+        name = os.path.basename(dirpath)
+        if depth != 1 or name in STRUCTURAL_DIRS or _inside(dirpath, claimed) or not check_name_ok(name):
+            continue
+        if any(_under(c, dirpath) for c in claimed):
+            continue
+        if has_logs_below(dirpath) or any(_under(t, dirpath) for t in transactions):
+            guess(dirpath, "log directory")
+
+    names_longest_first = sorted(profiles, key=len, reverse=True)
+    unattributed = []
+    for f in log_files + side_logs:
+        if any(_inside(f, p["log_dirs"]) for p in profiles.values()):
+            continue
+        base = os.path.basename(f)
+        owner = next((n for n in names_longest_first if base.startswith(n) and len(base) > len(n)
+                      and base[len(n)] in "_.-"), None)
+        if owner:
+            profiles[owner]["log_files"].append(f)
+        else:
+            unattributed.append(f)
+
+    for name, p in profiles.items():
+        p["dirs"] = _topmost(named_dirs.get(name, []))
+        for f in side_logs:
+            if _inside(f, p["dirs"]) and f not in p["log_files"]:
+                p["log_files"].append(f)
+        for kind, files in (("sockets", sockets), ("pid_files", pids)):
+            for f in files:
+                parts = f.split(os.sep)
+                if _inside(f, p["dirs"]) or name in parts or os.path.basename(f).startswith(name + "_"):
+                    p[kind].append(f)
+        socks = sorted(p["sockets"], key=lambda s: os.path.basename(s) != "service_profile_status.sock")
+        p["status_socket"] = socks[0] if socks else None
+
+    return {
+        "profiles": profiles,
+        "transaction_dirs": sorted(set(transactions)),
+        "unattributed_logs": [f for f in unattributed if _inside(f, CONFIG.logs_roots)],
+        "special_files": special,
+        "truncated": budget["truncated"],
+        "visited": CONFIG.max_index_files - budget["left"],
+        "seconds": round(time.time() - started, 3),
+        "built": time.time(),
+    }
+
+
+def check_name_ok(name):
+    return bool(re.match(r"^[A-Za-z0-9_.@-]{1,128}$", name)) and not name.startswith(".")
+
+
+def get_index(refresh=False):
+    with _index_lock:
+        now = time.time()
+        if refresh or _index_cache["data"] is None or now - _index_cache["time"] > INDEX_TTL:
+            _index_cache["data"] = build_index()
+            _index_cache["time"] = now
+        return _index_cache["data"]
+
+
+def discover_profiles():
+    return get_index()["profiles"]
 
 
 def profile_dirs(profile):
     check_profile_name(profile)
     profiles = discover_profiles()
+    if profile not in profiles:
+        profiles = get_index(refresh=True)["profiles"]
     if profile not in profiles:
         raise ToolError(
             "profile %r not found. Known profiles: %s" % (profile, ", ".join(profiles) or "none")
@@ -724,34 +963,12 @@ def walk_files(top, max_depth=8, max_files=20000):
 def find_profile_configs(profile):
     """YAML files that describe the profile, best candidates first."""
     info = profile_dirs(profile)
-    candidates = []
-    search_dirs = list(info.get("storage", []))
-    for d in info.get("generated", []):
-        search_dirs.append(os.path.join(d, "system"))
-    search_dirs.append(os.path.join(CONFIG.sowa_root, "backup", profile, "restored"))
-    for d in search_dirs:
-        if not os.path.isdir(d):
-            continue
-        for path in walk_files(d, max_depth=3, max_files=5000):
-            if path.lower().endswith((".yml", ".yaml")) and "/schemes/" not in path:
+    candidates = list(info.get("config_files", []))
+    for d in info.get("dirs", []):
+        for path in walk_files(d, max_depth=2, max_files=2000):
+            if os.path.splitext(os.path.basename(path))[0] == profile and \
+                    path.lower().endswith((".yml", ".yaml")):
                 candidates.append(path)
-    for root in CONFIG.extra_roots:
-        if not os.path.isdir(root):
-            continue
-        for path in walk_files(root, max_depth=4, max_files=5000):
-            if not path.lower().endswith((".yml", ".yaml")):
-                continue
-            base = os.path.splitext(os.path.basename(path))[0]
-            if base == profile:
-                candidates.append(path)
-                continue
-            try:
-                with open(path, "rb") as f:
-                    head = decode(f.read(4096))
-                if re.search(r"(?m)^profile:\s*[\"']?%s[\"']?\s*$" % re.escape(profile), head):
-                    candidates.append(path)
-            except OSError:
-                pass
 
     def score(path):
         base = os.path.splitext(os.path.basename(path))[0]
@@ -760,16 +977,20 @@ def find_profile_configs(profile):
             s -= 10
         if base in ("config", "profile", "main"):
             s -= 3
+        if os.sep + "backup" + os.sep in path or os.sep + "restored" + os.sep in path:
+            s += 20
         try:
             with open(path, "rb") as f:
-                head = decode(f.read(4096))
+                head = decode(f.read(16384))
             if re.search(r"(?m)^service:", head):
                 s -= 5
             if re.search(r"(?m)^profile:", head):
                 s -= 2
+            mtime = -os.stat(path).st_mtime
         except OSError:
             s += 100
-        return (s, path.count(os.sep), path)
+            mtime = 0
+        return (s, mtime, path)
 
     seen = []
     for c in candidates:
@@ -782,18 +1003,23 @@ def is_transaction_path(path):
     """EVH stage files and ModSecurity Concurrent audit files: one file per request."""
     parts = path.split(os.sep)
     for part in parts[:-1]:
-        if part in EVH_STAGES or part.endswith("_mds"):
+        if _is_transaction_dir_name(part):
             return True
     return False
 
 
-def walk_log_dir(top, max_depth=6):
-    """Like walk_files, but does not descend into per-request transaction directories."""
+def walk_log_dir(top, max_depth=None):
+    """Like walk_files, but skips per-request transaction directories."""
+    if max_depth is None:
+        max_depth = CONFIG.max_depth
     top_depth = top.rstrip(os.sep).count(os.sep)
     for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
         if dirpath.count(os.sep) - top_depth >= max_depth:
             dirnames[:] = []
-        dirnames[:] = sorted(d for d in dirnames if d not in EVH_STAGES and not d.endswith("_mds"))
+        dirnames[:] = sorted(d for d in dirnames if not _is_transaction_dir_name(d)
+                             and d.lower() not in DENY_DIR_NAMES)
+        if len(filenames) > TRANSACTION_DIR_FILES:
+            continue
         for fn in sorted(filenames):
             yield os.path.join(dirpath, fn)
 
@@ -801,13 +1027,16 @@ def walk_log_dir(top, max_depth=6):
 def profile_log_files(profile, include_rotated=True):
     info = profile_dirs(profile)
     files = []
-    for d in info.get("logs", []):
+    for d in info.get("log_dirs", []):
         for path in walk_log_dir(d):
             name = os.path.basename(path)
-            if ".log" not in name and not name.endswith((".gz", ".debug", ".txt", ".out", ".err")):
+            if not LOG_FILE_RE.search(name):
                 continue
             if not include_rotated and not name.endswith((".log", ".debug")):
                 continue
+            files.append(path)
+    for path in info.get("log_files", []):
+        if path not in files and (include_rotated or path.endswith((".log", ".debug"))):
             files.append(path)
     return files
 
@@ -1061,10 +1290,9 @@ def summarize_profile(doc, config_path):
 
     base_dirs = [os.path.dirname(config_path)]
     prof = doc.get("profile")
-    if isinstance(prof, str) and re.match(r"^[A-Za-z0-9_.@-]+$", prof):
-        for kind in _listdir(CONFIG.profile_storage):
-            d = os.path.join(CONFIG.profile_storage, kind, prof)
-            if os.path.isdir(d) and d not in base_dirs:
+    if isinstance(prof, str) and check_name_ok(prof):
+        for d in discover_profiles().get(prof, {}).get("dirs", []):
+            if d not in base_dirs:
                 base_dirs.append(d)
     refs = []
     for p, key, value in walk_values(doc):
@@ -1105,8 +1333,10 @@ def http_get_status(profile=None, port=None, path="/status", timeout=5.0):
         target = "http://127.0.0.1:%d%s" % (port, path)
         sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     else:
-        check_profile_name(profile)
-        sock_path = os.path.join(CONFIG.run_root, profile, "service_profile_status.sock")
+        sock_path = profile_dirs(profile).get("status_socket")
+        if not sock_path:
+            raise ToolError("no unix socket found for profile %r; pass 'port' of its status "
+                            "service instead" % profile)
         real = resolve_path(sock_path)
         if not stat.S_ISSOCK(os.stat(real).st_mode):
             raise ToolError("%s is not a unix socket" % real)
@@ -1162,61 +1392,65 @@ def _dechunk(body):
 # --------------------------------------------------------------------------
 
 def find_registry_files():
-    """profiles.yml of the configurator (profile registry with configured flag and pid)."""
-    found = []
-    for root in (os.path.join(CONFIG.install_root, "sowa-config"), CONFIG.profile_storage):
-        if not os.path.isdir(root):
-            continue
+    """profiles.yml / settings.yml of the configurator, wherever they are."""
+    found = list(get_index()["special_files"])
+    root = os.path.join(CONFIG.install_root, "sowa-config")
+    if os.path.isdir(root):
         for path in walk_files(root, max_depth=4, max_files=5000):
-            if os.path.basename(path) == "profiles.yml":
+            if os.path.basename(path) in ("profiles.yml", "settings.yml") and path not in found:
                 found.append(path)
-    return found[:5]
+    return found[:10]
+
+
+def _file_line(path, width=60):
+    try:
+        st = os.stat(path)
+        return "  %-*s %10s  %s" % (width, path, fmt_size(st.st_size), fmt_time(st.st_mtime))
+    except OSError as e:
+        return "  %-*s %s" % (width, path, e)
 
 
 def tool_sowa_overview(args):
+    idx = get_index(refresh=bool(args.get("refresh")))
     lines = ["SOWA read-only debug server %s" % SERVER_VERSION, ""]
     lines.append("Allowed roots:")
     for r in CONFIG.roots:
         lines.append("  %s %s" % (r, "(exists)" if os.path.isdir(r) else "(missing)"))
     lines.append("")
-    for label, path in (("profile storage", CONFIG.profile_storage), ("logs", CONFIG.logs_root),
-                        ("runtime", CONFIG.run_root), ("install", CONFIG.install_root)):
-        lines.append("%-16s %s %s" % (label + ":", path, "" if os.path.isdir(path) else "(missing)"))
-    kinds = [k for k in _listdir(CONFIG.profile_storage)
-             if os.path.isdir(os.path.join(CONFIG.profile_storage, k))]
-    if kinds:
-        lines.append("storage kinds:   %s" % ", ".join(kinds))
+    lines.append("Profile roots (configs, any depth): %s" % ", ".join(CONFIG.profile_roots))
+    lines.append("Logs roots (any depth):             %s" % ", ".join(CONFIG.logs_roots))
+    lines.append("Index: %d entries visited in %ss%s (max depth %d)" % (
+        idx["visited"], idx["seconds"],
+        ", TRUNCATED - raise --max-index-files" if idx["truncated"] else "", CONFIG.max_depth))
     lines.append("")
-    lines.append("Global logs:")
-    for name in GLOBAL_LOGS:
-        p = os.path.join(CONFIG.logs_root, name)
-        try:
-            st = os.stat(p)
-            lines.append("  %-40s %10s  %s" % (p, fmt_size(st.st_size), fmt_time(st.st_mtime)))
-        except OSError:
-            lines.append("  %-40s (missing)" % p)
-    lines.append("")
-    profiles = discover_profiles()
+    profiles = idx["profiles"]
     lines.append("Profiles (%d):" % len(profiles))
     for name, p in profiles.items():
-        flags = []
-        if p.get("generated"):
-            flags.append("configured")
-        if p.get("storage"):
-            flags.append("resources")
-        if p.get("logs"):
-            flags.append("logs")
-        if p.get("run"):
-            flags.append("run")
-        if p.get("status_socket"):
+        flags = ["found by " + "+".join(p["found_by"])]
+        flags.append("%d config" % len(p["config_files"]))
+        if p["log_dirs"] or p["log_files"]:
+            flags.append("logs: %s" % ", ".join((p["log_dirs"] + p["log_files"])[:3]))
+        if p["status_socket"]:
             flags.append("status.sock")
-        pids = [f for f in _listdir(os.path.join(CONFIG.run_root, name)) if f.endswith(".pid")]
-        if pids:
-            flags.append("pid: %s" % ", ".join(pids[:5]))
-        lines.append("  %-32s %s" % (name, ", ".join(flags)))
-    special = [os.path.join(CONFIG.profile_storage, "storage", "settings.yml")]
-    special += find_registry_files()
-    for sp in special:
+        if p["pid_files"]:
+            flags.append("pid: %s" % ", ".join(os.path.basename(x) for x in p["pid_files"][:5]))
+        lines.append("  %-32s %s" % (name, "; ".join(flags)))
+    tx = idx["transaction_dirs"]
+    if tx:
+        lines.append("")
+        lines.append("Per-request directories (EVH stages, ModSecurity audit; use find_request): %d"
+                     % len(tx))
+        for d in tx[:10]:
+            lines.append("  " + d)
+    other = sorted(idx["unattributed_logs"], key=lambda f: f.count(os.sep))
+    if other:
+        lines.append("")
+        lines.append("Logs not tied to a profile (e.g. sowa-config.log, sowa-nginx.log, sowa-mds.log):")
+        for f in other[:40]:
+            lines.append(_file_line(f))
+        if len(other) > 40:
+            lines.append("  ... %d more" % (len(other) - 40))
+    for sp in find_registry_files():
         if not os.path.isfile(sp) or is_denied_name(sp):
             continue
         try:
@@ -1230,7 +1464,7 @@ def tool_sowa_overview(args):
         lines.append("%s:" % sp)
         lines.extend("  " + l for l in redact(decode(data)).rstrip().splitlines()[:200])
     version_files = []
-    for root in (CONFIG.install_root, CONFIG.sowa_root):
+    for root in (CONFIG.install_root,):
         for path in walk_files(root, max_depth=3, max_files=3000) if os.path.isdir(root) else []:
             name = os.path.basename(path).lower()
             if name in ("version", "version.txt", "build.info", "release", "manifest.mf") or \
@@ -1253,60 +1487,61 @@ def tool_sowa_overview(args):
 
 
 def tool_list_profiles(args):
-    profiles = discover_profiles()
+    profiles = get_index(refresh=bool(args.get("refresh")))["profiles"]
     if not profiles:
-        return "No profiles found under %s, %s, %s" % (
-            CONFIG.profile_storage, CONFIG.logs_root, CONFIG.run_root)
+        return ("No profiles found. Searched configs (YAML with top-level 'profile:') under %s "
+                "and log directories under %s." % (", ".join(CONFIG.profile_roots),
+                                                   ", ".join(CONFIG.logs_roots)))
     return json.dumps(list(profiles.values()), ensure_ascii=False, indent=2)
 
 
 def tool_profile_info(args):
     profile = check_profile_name(args["profile"])
     info = profile_dirs(profile)
+    idx = get_index()
     out = collections.OrderedDict()
     out["profile"] = profile
-    out["generated_dirs"] = info.get("generated", [])
-    out["storage_dirs"] = info.get("storage", [])
-    out["log_dirs"] = info.get("logs", [])
-    out["run_dirs"] = info.get("run", [])
-    out["status_socket"] = info.get("status_socket")
-    for d in info.get("run", []):
-        pids = collections.OrderedDict()
-        for fn in _listdir(d):
-            if fn.endswith(".pid"):
-                try:
-                    with open(os.path.join(d, fn), "rb") as f:
-                        pid = decode(f.read(32)).strip()
-                    alive = pid.isdigit() and os.path.exists("/proc/%s" % pid)
-                    pids[fn] = "%s (%s)" % (pid, "running" if alive else "not running")
-                except OSError as e:
-                    pids[fn] = str(e)
-        if pids:
-            out["pid_files"] = pids
+    out["found_by"] = info["found_by"]
+    out["dirs"] = info["dirs"]
+    out["log_dirs"] = info["log_dirs"]
+    out["status_socket"] = info["status_socket"]
+    if info["sockets"]:
+        out["sockets"] = info["sockets"]
+    pids = collections.OrderedDict()
+    for path in info["pid_files"]:
+        try:
+            with open(path, "rb") as f:
+                pid = decode(f.read(32)).strip()
+            alive = pid.isdigit() and os.path.exists("/proc/%s" % pid)
+            pids[path] = "%s (%s)" % (pid, "running" if alive else "not running")
+        except OSError as e:
+            pids[path] = str(e)
+    if pids:
+        out["pid_files"] = pids
     configs = find_profile_configs(profile)
     out["config_files"] = configs
-    for d in info.get("generated", []):
-        gen = collections.OrderedDict()
-        for sub in ("system", "services"):
-            sd = os.path.join(d, sub)
-            if os.path.isdir(sd):
-                gen[sub] = [os.path.relpath(p, sd) for p in walk_files(sd, max_depth=3, max_files=500)][:200]
-        out["generated_files"] = gen
-    resources = []
-    for d in info.get("storage", []):
-        for path in walk_files(d, max_depth=5, max_files=2000):
-            resources.append(os.path.relpath(path, d))
-    out["storage_files"] = resources[:300]
-    if len(resources) > 300:
-        out["storage_files_truncated"] = len(resources)
+    files = collections.OrderedDict()
+    total = 0
+    for d in info["dirs"]:
+        listed = []
+        for path in walk_files(d, max_depth=6, max_files=3000):
+            if is_transaction_path(path):
+                continue
+            total += 1
+            if len(listed) < 300:
+                listed.append(os.path.relpath(path, d) + (" [protected]" if is_denied_name(path) else ""))
+        files[d] = listed
+    if files:
+        out["files_in_dirs"] = files
+        if total > 300 * len(files):
+            out["files_in_dirs_truncated"] = total
     evh = collections.OrderedDict()
-    for d in info.get("logs", []):
-        for dirpath, dirnames, _ in os.walk(d):
-            for stage in EVH_STAGES:
-                if stage in dirnames:
-                    sd = os.path.join(dirpath, stage)
-                    evh[os.path.relpath(sd, d)] = len(_listdir(sd))
-            dirnames[:] = [x for x in dirnames if x not in EVH_STAGES and not x.endswith("_mds")]
+    for d in idx["transaction_dirs"]:
+        if _inside(d, info["log_dirs"]) or _inside(d, info["dirs"]):
+            try:
+                evh[d] = len(os.listdir(d))
+            except OSError:
+                evh[d] = None
     if evh:
         out["evh_transaction_dirs"] = evh
     logs = []
@@ -1318,7 +1553,9 @@ def tool_profile_info(args):
         except OSError:
             pass
     logs.sort(key=lambda x: x["path"])
-    out["log_files"] = logs[:200]
+    out["log_files"] = logs[:300]
+    if len(logs) > 300:
+        out["log_files_truncated"] = len(logs)
     if configs:
         main = configs[0]
         out["main_config"] = main
@@ -1334,9 +1571,9 @@ def tool_profile_info(args):
         except Exception as e:  # noqa
             out["summary_error"] = "cannot summarize: %s" % e
     else:
-        out["note"] = ("No YAML config found. sowa-config takes the source YAML from any directory "
-                       "(--config path/profile.yml); add that directory with --extra-root, for "
-                       "example the 'proxies' directory of sowacfg.")
+        out["note"] = ("No YAML with 'profile: %s' found under %s. If the source config lives "
+                       "elsewhere, add that directory with --cfg-root or --extra-root."
+                       % (profile, ", ".join(CONFIG.profile_roots)))
     return redact(json.dumps(out, ensure_ascii=False, indent=2, default=str))
 
 
@@ -1346,7 +1583,9 @@ def tool_get_profile_config(args):
     configs = find_profile_configs(profile)
     if file_arg:
         real = resolve_path(file_arg if os.path.isabs(file_arg) else
-                            os.path.join((profile_dirs(profile).get("storage") or [CONFIG.sowa_root])[0], file_arg))
+                            os.path.join((profile_dirs(profile)["dirs"] or
+                                          [os.path.dirname(c) for c in configs] or CONFIG.roots)[0],
+                                         file_arg))
     else:
         if not configs:
             raise ToolError("no YAML config found for profile %r" % profile)
@@ -1375,7 +1614,15 @@ def tool_get_profile_config(args):
 
 
 def tool_list_directory(args):
-    real = resolve_path(args.get("path") or CONFIG.sowa_root)
+    if not args.get("path"):
+        lines = ["Allowed roots (pass one of them as 'path'):"]
+        for r in CONFIG.roots:
+            if os.path.isdir(r):
+                lines.append("  %s/  %d entries" % (r.rstrip(os.sep), len(_listdir(r))))
+            else:
+                lines.append("  %s  (missing)" % r)
+        return "\n".join(lines)
+    real = resolve_path(args["path"])
     if not os.path.isdir(real):
         raise ToolError("%s is not a directory" % real)
     depth = int(args.get("depth", 1))
@@ -1681,9 +1928,13 @@ def tool_profile_status(args):
 
 
 def tool_find_files(args):
-    root = resolve_path(args.get("root") or CONFIG.sowa_root)
-    if not os.path.isdir(root):
-        raise ToolError("%s is not a directory" % root)
+    if args.get("root"):
+        tops = [resolve_path(args["root"])]
+        if not os.path.isdir(tops[0]):
+            raise ToolError("%s is not a directory" % tops[0])
+    else:
+        tops = [r for r in CONFIG.roots if os.path.isdir(r)]
+    root = ", ".join(tops)
     name_glob = args.get("name", "*")
     contains = compile_regex(args.get("contains"), True)
     max_results = int(args.get("max_results", 200))
@@ -1691,7 +1942,12 @@ def tool_find_files(args):
     cutoff = time.time() - float(newer) * 60 if newer is not None else None
     results = []
     scanned = 0
-    for path in walk_files(root, max_depth=int(args.get("max_depth", 10)), max_files=200000):
+    def all_files():
+        for top in tops:
+            for path in walk_files(top, max_depth=int(args.get("max_depth", 10)), max_files=200000):
+                yield path
+
+    for path in all_files():
         if not fnmatch.fnmatch(os.path.basename(path), name_glob):
             continue
         try:
@@ -1742,10 +1998,10 @@ def tool_find_request(args):
         raise ToolError("request_id may contain only letters, digits and . _ : @ - (3..128 chars)")
     max_file_bytes = int(args.get("max_file_bytes", 65536))
     if args.get("profile"):
-        tops = profile_dirs(args["profile"]).get("logs", [])
+        info = profile_dirs(args["profile"])
+        tops = info["log_dirs"] + [d for d in info["dirs"] if not _inside(d, info["log_dirs"])]
     else:
-        tops = [os.path.join(CONFIG.logs_root, n) for n in _listdir(CONFIG.logs_root)
-                if os.path.isdir(os.path.join(CONFIG.logs_root, n))]
+        tops = [r for r in CONFIG.logs_roots if os.path.isdir(r)]
     lifecycle = ("client_request", "upstream_request", "upstream_response", "client_response")
     stage_order = dict((s, i) for i, s in enumerate(lifecycle))
     tx_files = []
@@ -1834,30 +2090,37 @@ def _obj(props, required=None):
 
 
 P_PROFILE = {"type": "string", "description": "SOWA profile name", "maxLength": 128}
-P_PATH = {"type": "string", "description": "Absolute path, or relative to the SOWA root (/sowa)",
+P_REFRESH = {"type": "boolean", "default": False,
+             "description": "rebuild the file index now (it is cached for 30 s)"}
+P_PATH = {"type": "string", "description": "Absolute path, or relative to an allowed root",
           "maxLength": 4096}
 
 TOOLS = [
     {
         "name": "sowa_overview",
         "title": "SOWA overview",
-        "description": "Overview of the SOWA host: allowed roots, profile storage, log and runtime "
-                       "directories, discovered profiles and version files. Start here.",
-        "inputSchema": _obj({}),
+        "description": "Overview of the SOWA host: allowed roots, profiles discovered at any depth "
+                       "under sowacfg and sowalogs (by 'profile:' in YAML and by log directories), "
+                       "logs not tied to a profile (sowa-config.log etc.), per-request directories "
+                       "and version files. Start here.",
+        "inputSchema": _obj({"refresh": P_REFRESH}),
         "handler": tool_sowa_overview,
     },
     {
         "name": "list_profiles",
         "title": "List profiles",
-        "description": "List SOWA profiles found in /sowa/profile_storage/*/, /sowalogs/ and /sowarun/.",
-        "inputSchema": _obj({}),
+        "description": "List SOWA profiles with how each was found, its config files, directories, "
+                       "log directories, sockets and pid files. Nothing is assumed about nesting: "
+                       "configs are YAML files with a top-level 'profile: <name>', log directories "
+                       "are directories named like the profile at any depth.",
+        "inputSchema": _obj({"refresh": P_REFRESH}),
         "handler": tool_list_profiles,
     },
     {
         "name": "profile_info",
         "title": "Profile details",
-        "description": "Everything about one profile: generated dir /sowa/<profile>, resources in "
-                       "profile_storage, config files, log files, EVH transaction dirs, pid files, "
+        "description": "Everything about one profile: its directories and files, config files, "
+                       "log files, EVH transaction dirs, pid files, "
                        "status socket, parsed config summary with !include resolved (services, ports, "
                        "upstreams, validators) and detected problems such as missing schema files.",
         "inputSchema": _obj({"profile": P_PROFILE}, ["profile"]),
@@ -1879,7 +2142,8 @@ TOOLS = [
     {
         "name": "list_directory",
         "title": "List directory",
-        "description": "List a directory inside the allowed roots with type, size, mtime and mode.",
+        "description": "List a directory inside the allowed roots with type, size, mtime and mode. "
+                       "Without 'path' lists the allowed roots.",
         "inputSchema": _obj({
             "path": P_PATH,
             "depth": {"type": "integer", "minimum": 1, "maximum": 6, "default": 1},
@@ -1983,8 +2247,8 @@ TOOLS = [
     {
         "name": "find_files",
         "title": "Find files",
-        "description": "Find files by name glob under an allowed root, optionally by content regex "
-                       "or modification time.",
+        "description": "Find files by name glob under an allowed root (default: all roots), "
+                       "optionally by content regex or modification time.",
         "inputSchema": _obj({
             "root": P_PATH,
             "name": {"type": "string", "maxLength": 200, "default": "*"},
@@ -2119,8 +2383,9 @@ INSTRUCTIONS = (
     "Read-only access to Platform V SOWA files. Start with sowa_overview, then profile_info "
     "for a profile. Use log_error_summary / access_log_stats for a quick picture, "
     "search_logs / tail_file to dig into logs and find_request to follow one request through "
-    "EVH and ModSecurity records. Global logs: /sowalogs/sowa-config.log (configurator), "
-    "sowa-nginx.log, sowa-mds.log. No tool can change anything."
+    "EVH and ModSecurity records. Profiles and logs are discovered at any depth under the "
+    "sowacfg and sowalogs roots; paths differ per profile, so take them from profile_info "
+    "instead of guessing. No tool can change anything."
 )
 
 
@@ -2490,6 +2755,37 @@ def self_test():
             f.write("ERROR: Failed to configure profile: File \"/sowa/profile_storage/custom/p/x.yml\" "
                     "does not exist!\n")
 
+        # Arbitrary nesting: nothing here follows the documented layout.
+        cfg = os.path.join(tmp, "home-sowacfg")
+        deep = os.path.join(cfg, "team", "a", "deep", "proxies")
+        os.makedirs(deep)
+        with open(os.path.join(deep, "whatever.yaml"), "w") as f:
+            f.write("# comment\nprofile: 'nested_prof'\nversion: 2.0.3\nservice:\n  service_http_proxy:\n"
+                    "  - id: n1\n    listen:\n    - port: 7001\n    validators:\n      validator_json:\n"
+                    "        request:\n        - method: post\n          schema: schemes/s.json\n")
+        res = os.path.join(cfg, "resources", "x", "nested_prof", "schemes")
+        os.makedirs(res)
+        with open(os.path.join(res, "s.json"), "w") as f:
+            f.write("{}\n")
+        with open(os.path.join(cfg, "team", "notes.yml"), "w") as f:
+            f.write("owner: team\n  profile: not_a_profile\n")
+        nlog = os.path.join(logs, "env", "dc1", "nested_prof", "whatever")
+        os.makedirs(nlog)
+        with open(os.path.join(nlog, "app_error.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [error] 1#1: nested upstream timed out\n")
+        os.makedirs(os.path.join(nlog, "client_request"))
+        with open(os.path.join(nlog, "client_request", "rq-77.log"), "w") as f:
+            f.write("nested request body\n")
+        ghost = os.path.join(logs, "env", "dc2", "ghost", "services")
+        os.makedirs(ghost)
+        with open(os.path.join(ghost, "g_error.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [crit] 1#1: ghost failure\n")
+        os.makedirs(os.path.join(logs, "flatprof"))
+        with open(os.path.join(logs, "flatprof", "err.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [error] 1#1: flat failure\n")
+        with open(os.path.join(logs, "nested_prof-extra.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [warn] 1#1: extra by name\n")
+
         sock_path = os.path.join(run, "json_validation", "service_profile_status.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(sock_path)
@@ -2510,8 +2806,10 @@ def self_test():
         global CONFIG
         ns = build_parser().parse_args([
             "--sowa-root", sowa, "--logs-root", logs, "--run-root", run,
-            "--install-root", os.path.join(tmp, "usr-local-sowa"), "--extra-root", src])
+            "--install-root", os.path.join(tmp, "usr-local-sowa"), "--extra-root", src,
+            "--cfg-root", cfg])
         CONFIG = Config(ns)
+        _index_cache["data"] = None
 
         failures = []
 
@@ -2608,7 +2906,7 @@ def self_test():
         check("generated config readable", "worker_processes" in text(r), text(r))
         r, s = call26("sowa_overview", {})
         t = text(r)
-        check("overview generated + global logs", "evh_profile" in t and "configured" in t
+        check("overview generated + global logs", "evh_profile" in t and "generated" in t
               and "sowa-config.log" in t, t)
         r, s = call26("profile_info", {"profile": "evh_profile"})
         t = text(r)
@@ -2629,6 +2927,30 @@ def self_test():
         check("find_request rejects bad id", r["result"]["isError"], text(r))
         r, s = call26("log_error_summary", {"path": os.path.join(logs, "sowa-config.log")})
         check("global log readable", "unparsed lines: 1" in text(r), text(r))
+        r, s = call26("list_profiles", {"refresh": True})
+        profs = dict((p["name"], p) for p in json.loads(text(r)))
+        check("nested profile from config", "nested_prof" in profs
+              and profs["nested_prof"]["config_files"] == [os.path.join(deep, "whatever.yaml")], text(r))
+        check("nested profile logs by name", profs.get("nested_prof", {}).get("log_dirs") ==
+              [os.path.join(logs, "env", "dc1", "nested_prof")], text(r))
+        check("nested profile log by file name", os.path.join(logs, "nested_prof-extra.log") in
+              profs.get("nested_prof", {}).get("log_files", []), text(r))
+        check("guessed by log layout", "log layout" in profs.get("ghost", {}).get("found_by", []), text(r))
+        check("guessed top-level log dir", "log directory" in profs.get("flatprof", {}).get("found_by", []),
+              text(r))
+        check("no false profiles", not set(profs) & {"env", "dc1", "dc2", "not_a_profile", "whatever",
+                                                     "services", "team"}, str(sorted(profs)))
+        r, s = call26("profile_info", {"profile": "nested_prof"})
+        t = text(r)
+        check("nested profile_info", "7001" in t and "app_error.log" in t and "rq-77" not in t
+              and "schemes/s.json" in t and "not found" not in t, t)
+        r, s = call26("log_error_summary", {"profile": "nested_prof"})
+        check("nested error summary", "nested upstream timed out" in text(r)
+              and "extra by name" in text(r), text(r))
+        r, s = call26("find_request", {"request_id": "rq-77"})
+        check("nested find_request", "nested request body" in text(r), text(r))
+        r, s = call26("search_logs", {"profile": "ghost", "pattern": "ghost failure"})
+        check("guessed profile search", "1 match" in text(r), text(r))
         doc = parse_yaml("s:\n  p:\n  !include: a.yml\n  - id: b\n  q:\n  !include: c.yml\n  m: 1\n")
         check("yaml !include in sequence", doc == {"s": {"p": [{"!include": "a.yml"}, {"id": "b"}],
                                                          "q": [{"!include": "c.yml"}], "m": 1}}, str(doc))
@@ -2658,13 +2980,22 @@ def build_parser():
                    help="require 'Authorization: Bearer <token>' (env SOWA_MCP_TOKEN)")
     p.add_argument("--allow-origin", action="append", default=[],
                    help="allowed browser Origin (repeatable); requests with other Origin get 403")
-    p.add_argument("--sowa-root", default=env("SOWA_ROOT", "/sowa"))
-    p.add_argument("--logs-root", default=env("SOWA_LOGS_ROOT", "/sowalogs"))
-    p.add_argument("--run-root", default=env("SOWA_RUN_ROOT", "/sowarun"))
+    p.add_argument("--cfg-root", action="append", default=_split_paths(env("SOWA_CFG_ROOTS")),
+                   help="where profile YAML/resources live, searched at any depth (repeatable; "
+                        "default: home of user sowacfg, /sowacfg)")
+    p.add_argument("--logs-root", action="append", default=_split_paths(env("SOWA_LOGS_ROOTS")),
+                   help="where logs live, searched at any depth (repeatable; default /sowalogs)")
+    p.add_argument("--sowa-root", default=env("SOWA_ROOT", "/sowa"),
+                   help="generated profiles, also searched for profile configs")
+    p.add_argument("--run-root", default=env("SOWA_RUN_ROOT", "/sowarun"),
+                   help="pid files and status sockets")
     p.add_argument("--install-root", default=env("SOWA_INSTALL_ROOT", "/usr/local/sowa"))
-    p.add_argument("--extra-root", action="append",
-                   default=[x for x in (env("SOWA_MCP_EXTRA_ROOTS") or "").split(":") if x],
-                   help="additional readable directory, e.g. sowacfg 'proxies' (repeatable)")
+    p.add_argument("--extra-root", action="append", default=_split_paths(env("SOWA_MCP_EXTRA_ROOTS")),
+                   help="additional readable directory searched for profiles (repeatable)")
+    p.add_argument("--max-depth", type=int, default=int(env("SOWA_MCP_MAX_DEPTH", "16")),
+                   help="max directory depth when indexing roots")
+    p.add_argument("--max-index-files", type=int, default=300000,
+                   help="max files visited per index rebuild")
     p.add_argument("--deny", action="append", default=[],
                    help="additional file name glob that must never be read (repeatable)")
     p.add_argument("--no-redact", action="store_true", help="do not mask passwords/tokens in output")
