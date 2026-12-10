@@ -18,18 +18,21 @@ Transports:
   * stdio (default): newline-delimited JSON-RPC on stdin/stdout.
   * Streamable HTTP: POST only, JSON responses, no SSE, no sessions.
 
-Where things are looked up (nothing about nesting is hardcoded, every root is
-walked up to --max-depth, per-request directories are counted but not listed):
-  --cfg-root   home of user sowacfg, /sowacfg   profile configs: any YAML with a
-                                                top-level "profile: <name>"; profile
-                                                directories: any dir named <name>
-  --logs-root  /sowalogs                        log dirs named <name> at any depth;
-                                                dirs with system/ or services/ and
-                                                top-level log dirs without a known
-                                                profile are reported as guessed profiles
-  --sowa-root  /sowa                            generated profiles (<name>/system/sowa.conf)
-  --run-root   /sowarun                         pid files and unix sockets
-  --extra-root ...                              anything else that may be read
+Where things are looked up: every allowed root is indexed the same way, at any
+depth (--max-depth), nothing about nesting or folder names is hardcoded:
+  roots      --cfg-root (home of user sowacfg, /sowacfg), --logs-root (/sowalogs),
+             --sowa-root (/sowa), --run-root (/sowarun), --install-root
+             (/usr/local/sowa), --extra-root, and automatically every existing
+             /sowa*, /opt/sowa*, /usr/local/sowa*, /etc/sowa*, /var/log/sowa*,
+             /var/lib/sowa*, /run/sowa*, /home/sowa*, /data/sowa* and homes of
+             sowa* users (--no-auto-roots to disable)
+  configs    any YAML with a top-level "profile: <name>"; <name>/system/sowa.conf
+  profile    any directory named <name>; the ones with logs below are its log
+             dirs; files named <name>_*.log belong to it too; dirs with system/ or
+             services/ holding logs, and top-level dirs of a logs root, are
+             reported as profiles guessed from logs
+  runtime    *.pid and *.sock in profile dirs or with the profile in their path
+  requests   EVH stage dirs, *_mds and dirs with >2000 files are counted, not listed
 
 Any cert/private directory and any file containing a PEM private key are never
 returned.
@@ -66,7 +69,7 @@ except ImportError:  # pragma: no cover
     sys.exit(1)
 
 SERVER_NAME = "sowa-mcp"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 
 PROTOCOL_2026 = "2026-07-28"
 STATELESS_VERSIONS = [PROTOCOL_2026]
@@ -143,6 +146,37 @@ def _split_paths(value):
     return [x for x in (value or "").split(":") if x]
 
 
+AUTO_ROOT_GLOBS = ("/sowa*", "/opt/sowa*", "/usr/local/sowa*", "/etc/sowa*", "/var/log/sowa*",
+                   "/var/lib/sowa*", "/var/run/sowa*", "/run/sowa*", "/home/sowa*", "/data/sowa*")
+
+
+def auto_roots():
+    """Every directory that looks like it belongs to SOWA: /sowa*, /opt/sowa*, homes of sowa* users..."""
+    import glob
+    found = []
+    for pattern in AUTO_ROOT_GLOBS:
+        found += sorted(glob.glob(pattern))
+    try:
+        import pwd
+        for pw in pwd.getpwall():
+            if pw.pw_name.lower().startswith("sowa") and pw.pw_dir not in ("/", ""):
+                found.append(pw.pw_dir)
+    except ImportError:
+        pass
+    return [p for p in found if os.path.isdir(p)]
+
+
+def guess_root_kind(path):
+    name = os.path.basename(path.rstrip(os.sep)).lower()
+    if "log" in path.lower():
+        return "logs"
+    if "run" in name:
+        return "run"
+    if "cfg" in name or "conf" in name:
+        return "cfg"
+    return "sowa"
+
+
 class Config(object):
     def __init__(self, args):
         self.cfg_roots = [os.path.abspath(p) for p in (args.cfg_root or default_cfg_roots())]
@@ -151,17 +185,33 @@ class Config(object):
         self.run_root = os.path.abspath(args.run_root)
         self.install_root = os.path.abspath(args.install_root)
         self.extra_roots = [os.path.abspath(p) for p in (args.extra_root or [])]
-        # Places where profile configs/resources may live; logs are searched in logs_roots.
-        self.profile_roots = self.cfg_roots + [self.sowa_root] + self.extra_roots
         self.max_depth = args.max_depth
         self.max_index_files = args.max_index_files
-        roots = self.cfg_roots + self.logs_roots + [self.sowa_root, self.run_root, self.install_root]
-        roots += self.extra_roots
-        self.roots = []
-        for r in roots:
-            real = os.path.realpath(r)
-            if real not in self.roots:
-                self.roots.append(real)
+        # real path -> kinds; every root is indexed the same way, kinds only label the output
+        # and mark where top-level directories may be taken for profile log directories.
+        self.root_kinds = collections.OrderedDict()
+
+        def add(path, kind):
+            real = os.path.realpath(path)
+            kinds = self.root_kinds.setdefault(real, [])
+            if kind not in kinds:
+                kinds.append(kind)
+
+        for p in self.cfg_roots:
+            add(p, "cfg")
+        for p in self.logs_roots:
+            add(p, "logs")
+        add(self.sowa_root, "sowa")
+        add(self.run_root, "run")
+        add(self.install_root, "install")
+        for p in self.extra_roots:
+            add(p, "extra")
+        if not args.no_auto_roots:
+            for p in auto_roots():
+                if os.path.realpath(p) not in self.root_kinds:
+                    add(p, guess_root_kind(p))
+        self.roots = list(self.root_kinds)
+        self.logs_roots = [r for r, k in self.root_kinds.items() if "logs" in k]
         self.redact = not args.no_redact
         self.allow_status = not args.no_status
         self.max_output_chars = args.max_output_chars
@@ -756,34 +806,40 @@ def _yaml_profile_name(path):
 
 
 def build_index():
-    """Find profiles by content, not by fixed paths.
+    """Find profiles by content, not by fixed paths. Every allowed root is indexed the same way.
 
-    * profile config: any YAML under the profile roots (sowacfg, /sowa, --extra-root), at any
-      depth, with a top-level `profile: <name>` line;
+    * profile config: any YAML, at any depth, with a top-level `profile: <name>` line;
+    * generated profile: `<name>/system/sowa.conf`;
     * profile directories: directories named exactly like the profile, at any depth;
-    * profile logs: directories under the logs roots named like the profile, at any depth;
-      directories that look like a SOWA log tree (system/, services/) or top-level log
-      directories with no known profile are reported as profiles guessed from logs;
+    * profile logs: those of the profile directories that have log files below them, plus log
+      files named `<profile>_...`; directories that look like a SOWA log tree (system/,
+      services/ with logs) and top-level directories of logs roots are reported as profiles
+      guessed from logs;
     * per-request directories (EVH stages, *_mds, very large dirs) are counted, not listed.
     """
     budget = {"left": CONFIG.max_index_files, "truncated": False}
     started = time.time()
+    roots = [r for r in CONFIG.roots if os.path.isdir(r)]
+    root_set = set(roots)
     configs = collections.OrderedDict()
     named_dirs = {}
-    side_logs = []
+    log_files = []
     sockets, pids, special = [], [], []
     generated = set()
-    seen_roots = []
-    for root in CONFIG.profile_roots + [CONFIG.run_root]:
-        real_root = os.path.realpath(root)
-        if not os.path.isdir(real_root) or _inside(real_root, seen_roots):
-            continue
-        seen_roots.append(real_root)
+    transactions = []
+    dir_records = []
+    for root in roots:
+        kinds = CONFIG.root_kinds.get(root, [])
         for dirpath, dirnames, tx, filenames, depth in _index_walk(root, budget):
+            # nested roots are walked on their own, with their own depth and kinds
+            dirnames[:] = [d for d in dirnames if os.path.join(dirpath, d) not in root_set]
+            transactions.extend(os.path.join(dirpath, d) for d in tx)
             if depth > 0:
                 named_dirs.setdefault(os.path.basename(dirpath), []).append(dirpath)
             if len(filenames) > TRANSACTION_DIR_FILES:
+                transactions.append(dirpath)
                 continue
+            dir_records.append((dirpath, frozenset(dirnames) | frozenset(tx), depth, kinds))
             for fn in filenames:
                 path = os.path.join(dirpath, fn)
                 low = fn.lower()
@@ -800,29 +856,18 @@ def build_index():
                     if name:
                         configs.setdefault(name, []).append(path)
                 elif LOG_FILE_RE.search(fn):
-                    side_logs.append(path)
+                    log_files.append(path)
                 elif fn == "sowa.conf" and os.path.basename(dirpath) == "system" and depth > 1:
                     name = os.path.basename(os.path.dirname(dirpath))
                     if check_name_ok(name):
                         generated.add(name)
 
-    log_dirs = []
-    log_files = []
-    transactions = []
-    for root in CONFIG.logs_roots:
-        real_root = os.path.realpath(root)
-        if not os.path.isdir(real_root) or real_root in seen_roots:
-            continue
-        seen_roots.append(real_root)
-        for dirpath, dirnames, tx, filenames, depth in _index_walk(root, budget):
-            transactions.extend(os.path.join(dirpath, d) for d in tx)
-            if len(filenames) > TRANSACTION_DIR_FILES:
-                transactions.append(dirpath)
-                continue
-            log_dirs.append((dirpath, frozenset(dirnames) | frozenset(tx), depth))
-            for fn in filenames:
-                if LOG_FILE_RE.search(fn) and not is_denied_name(os.path.join(dirpath, fn)):
-                    log_files.append(os.path.join(dirpath, fn))
+    with_logs = set()
+    for f in log_files + transactions:
+        d = os.path.dirname(f) if f in log_files else f
+        while d not in with_logs and d not in root_set and len(d) > 1:
+            with_logs.add(d)
+            d = os.path.dirname(d)
 
     profiles = collections.OrderedDict()
 
@@ -840,20 +885,15 @@ def build_index():
         p["found_by"].append("config")
         p["config_files"] = configs[name]
     for name in sorted(generated):
-        p = prof(name)
-        p["found_by"].append("generated (system/sowa.conf)")
+        prof(name)["found_by"].append("generated (system/sowa.conf)")
 
-    logs_by_name = {}
-    for dirpath, children, depth in log_dirs:
-        if depth > 0:
-            logs_by_name.setdefault(os.path.basename(dirpath), []).append(dirpath)
+    def log_dirs_for(name):
+        return _topmost(d for d in named_dirs.get(name, []) if d in with_logs)
+
     claimed = []
     for name, p in profiles.items():
-        p["log_dirs"] = _topmost(logs_by_name.get(name, []))
+        p["log_dirs"] = log_dirs_for(name)
         claimed += p["log_dirs"]
-
-    def has_logs_below(d):
-        return any(_under(f, d) for f in log_files)
 
     def guess(dirpath, how):
         name = os.path.basename(dirpath)
@@ -861,27 +901,28 @@ def build_index():
             return
         p = prof(name)
         p["found_by"].append(how)
-        p["log_dirs"] = _topmost(logs_by_name.get(name, [dirpath]))
+        p["log_dirs"] = log_dirs_for(name) or [dirpath]
         claimed.extend(p["log_dirs"])
 
-    for dirpath, children, depth in log_dirs:
+    for dirpath, children, depth, kinds in dir_records:
         name = os.path.basename(dirpath)
-        if depth == 0 or name in STRUCTURAL_DIRS or _inside(dirpath, claimed):
+        if depth == 0 or name in STRUCTURAL_DIRS or dirpath not in with_logs or \
+                _inside(dirpath, claimed) or not check_name_ok(name):
             continue
-        if children & LOG_LAYOUT_MARKERS and check_name_ok(name):
+        if any(os.path.join(dirpath, c) in with_logs for c in children & LOG_LAYOUT_MARKERS):
             guess(dirpath, "log layout")
-    for dirpath, children, depth in log_dirs:
+    for dirpath, children, depth, kinds in dir_records:
         name = os.path.basename(dirpath)
-        if depth != 1 or name in STRUCTURAL_DIRS or _inside(dirpath, claimed) or not check_name_ok(name):
+        if depth != 1 or "logs" not in kinds or name in STRUCTURAL_DIRS or dirpath not in with_logs \
+                or _inside(dirpath, claimed) or not check_name_ok(name):
             continue
         if any(_under(c, dirpath) for c in claimed):
             continue
-        if has_logs_below(dirpath) or any(_under(t, dirpath) for t in transactions):
-            guess(dirpath, "log directory")
+        guess(dirpath, "log directory")
 
     names_longest_first = sorted(profiles, key=len, reverse=True)
     unattributed = []
-    for f in log_files + side_logs:
+    for f in log_files:
         if any(_inside(f, p["log_dirs"]) for p in profiles.values()):
             continue
         base = os.path.basename(f)
@@ -894,9 +935,6 @@ def build_index():
 
     for name, p in profiles.items():
         p["dirs"] = _topmost(named_dirs.get(name, []))
-        for f in side_logs:
-            if _inside(f, p["dirs"]) and f not in p["log_files"]:
-                p["log_files"].append(f)
         for kind, files in (("sockets", sockets), ("pid_files", pids)):
             for f in files:
                 parts = f.split(os.sep)
@@ -908,8 +946,9 @@ def build_index():
     return {
         "profiles": profiles,
         "transaction_dirs": sorted(set(transactions)),
-        "unattributed_logs": [f for f in unattributed if _inside(f, CONFIG.logs_roots)],
+        "unattributed_logs": unattributed,
         "special_files": special,
+        "sockets": sockets,
         "truncated": budget["truncated"],
         "visited": CONFIG.max_index_files - budget["left"],
         "seconds": round(time.time() - started, 3),
@@ -1413,12 +1452,11 @@ def _file_line(path, width=60):
 def tool_sowa_overview(args):
     idx = get_index(refresh=bool(args.get("refresh")))
     lines = ["SOWA read-only debug server %s" % SERVER_VERSION, ""]
-    lines.append("Allowed roots:")
-    for r in CONFIG.roots:
-        lines.append("  %s %s" % (r, "(exists)" if os.path.isdir(r) else "(missing)"))
+    lines.append("Allowed roots (all indexed the same way, at any depth):")
+    for r, kinds in CONFIG.root_kinds.items():
+        lines.append("  %-40s %-14s %s" % (r, ",".join(kinds),
+                                           "exists" if os.path.isdir(r) else "missing"))
     lines.append("")
-    lines.append("Profile roots (configs, any depth): %s" % ", ".join(CONFIG.profile_roots))
-    lines.append("Logs roots (any depth):             %s" % ", ".join(CONFIG.logs_roots))
     lines.append("Index: %d entries visited in %ss%s (max depth %d)" % (
         idx["visited"], idx["seconds"],
         ", TRUNCATED - raise --max-index-files" if idx["truncated"] else "", CONFIG.max_depth))
@@ -1489,9 +1527,8 @@ def tool_sowa_overview(args):
 def tool_list_profiles(args):
     profiles = get_index(refresh=bool(args.get("refresh")))["profiles"]
     if not profiles:
-        return ("No profiles found. Searched configs (YAML with top-level 'profile:') under %s "
-                "and log directories under %s." % (", ".join(CONFIG.profile_roots),
-                                                   ", ".join(CONFIG.logs_roots)))
+        return ("No profiles found. Searched YAML with top-level 'profile:', */system/sowa.conf "
+                "and log directories under %s." % ", ".join(CONFIG.roots))
     return json.dumps(list(profiles.values()), ensure_ascii=False, indent=2)
 
 
@@ -1523,6 +1560,8 @@ def tool_profile_info(args):
     files = collections.OrderedDict()
     total = 0
     for d in info["dirs"]:
+        if _inside(d, info["log_dirs"]):
+            continue
         listed = []
         for path in walk_files(d, max_depth=6, max_files=3000):
             if is_transaction_path(path):
@@ -1572,8 +1611,8 @@ def tool_profile_info(args):
             out["summary_error"] = "cannot summarize: %s" % e
     else:
         out["note"] = ("No YAML with 'profile: %s' found under %s. If the source config lives "
-                       "elsewhere, add that directory with --cfg-root or --extra-root."
-                       % (profile, ", ".join(CONFIG.profile_roots)))
+                       "elsewhere, add that directory with --extra-root."
+                       % (profile, ", ".join(CONFIG.roots)))
     return redact(json.dumps(out, ensure_ascii=False, indent=2, default=str))
 
 
@@ -2001,7 +2040,7 @@ def tool_find_request(args):
         info = profile_dirs(args["profile"])
         tops = info["log_dirs"] + [d for d in info["dirs"] if not _inside(d, info["log_dirs"])]
     else:
-        tops = [r for r in CONFIG.logs_roots if os.path.isdir(r)]
+        tops = [r for r in CONFIG.roots if os.path.isdir(r)]
     lifecycle = ("client_request", "upstream_request", "upstream_response", "client_response")
     stage_order = dict((s, i) for i, s in enumerate(lifecycle))
     tx_files = []
@@ -2025,6 +2064,7 @@ def tool_find_request(args):
         return (os.path.dirname(os.path.dirname(p)), stage_order.get(parent, 9), mtime, p)
 
     out = ["# request %s: %d transaction file(s) (EVH stages, ModSecurity audit)" % (rid, len(tx_files))]
+    tx_files = sorted(set(tx_files))
     for p in sorted(tx_files, key=sort_key)[: int(args.get("max_files", 20))]:
         if is_denied_name(p) or file_has_private_key(p):
             out.append("== %s: skipped (protected)" % p)
@@ -2055,10 +2095,12 @@ def tool_find_request(args):
         matches = []
         scanned = 0
         rx = re.compile(re.escape(rid))
+        seen = set()
         for top in tops:
             for path in walk_log_dir(top):
-                if not path.endswith((".log", ".debug")) or is_denied_name(path):
+                if path in seen or not path.endswith((".log", ".debug")) or is_denied_name(path):
                     continue
+                seen.add(path)
                 try:
                     with open(path, "rb") as f:
                         for lineno, raw in enumerate(f, 1):
@@ -2099,8 +2141,9 @@ TOOLS = [
     {
         "name": "sowa_overview",
         "title": "SOWA overview",
-        "description": "Overview of the SOWA host: allowed roots, profiles discovered at any depth "
-                       "under sowacfg and sowalogs (by 'profile:' in YAML and by log directories), "
+        "description": "Overview of the SOWA host: allowed roots (all SOWA directories), profiles "
+                       "discovered at any depth in any of them (by 'profile:' in YAML, "
+                       "system/sowa.conf and log directories), "
                        "logs not tied to a profile (sowa-config.log etc.), per-request directories "
                        "and version files. Start here.",
         "inputSchema": _obj({"refresh": P_REFRESH}),
@@ -2383,8 +2426,8 @@ INSTRUCTIONS = (
     "Read-only access to Platform V SOWA files. Start with sowa_overview, then profile_info "
     "for a profile. Use log_error_summary / access_log_stats for a quick picture, "
     "search_logs / tail_file to dig into logs and find_request to follow one request through "
-    "EVH and ModSecurity records. Profiles and logs are discovered at any depth under the "
-    "sowacfg and sowalogs roots; paths differ per profile, so take them from profile_info "
+    "EVH and ModSecurity records. Profiles, configs and logs are discovered at any depth in "
+    "every SOWA directory; paths differ per profile, so take them from profile_info "
     "instead of guessing. No tool can change anything."
 )
 
@@ -2786,6 +2829,13 @@ def self_test():
         with open(os.path.join(logs, "nested_prof-extra.log"), "w") as f:
             f.write("2026/12/10 07:00:00 [warn] 1#1: extra by name\n")
 
+        with open(os.path.join(run, "json_validation", "debug.log"), "w") as f:
+            f.write("2026/12/10 07:00:00 [debug] 1#1: runtime debug line\n")
+        inst = os.path.join(tmp, "usr-local-sowa")
+        os.makedirs(os.path.join(inst, "sowa-config"))
+        with open(os.path.join(inst, "sowa-config", "sowa-config.log"), "w") as f:
+            f.write("INFO configurator started\n")
+
         sock_path = os.path.join(run, "json_validation", "service_profile_status.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(sock_path)
@@ -2806,8 +2856,8 @@ def self_test():
         global CONFIG
         ns = build_parser().parse_args([
             "--sowa-root", sowa, "--logs-root", logs, "--run-root", run,
-            "--install-root", os.path.join(tmp, "usr-local-sowa"), "--extra-root", src,
-            "--cfg-root", cfg])
+            "--install-root", inst, "--extra-root", src,
+            "--cfg-root", cfg, "--no-auto-roots"])
         CONFIG = Config(ns)
         _index_cache["data"] = None
 
@@ -2949,6 +2999,17 @@ def self_test():
               and "extra by name" in text(r), text(r))
         r, s = call26("find_request", {"request_id": "rq-77"})
         check("nested find_request", "nested request body" in text(r), text(r))
+        r, s = call26("list_profiles", {"refresh": True})
+        profs = dict((p["name"], p) for p in json.loads(text(r)))
+        check("logs outside logs roots", os.path.join(run, "json_validation", "debug.log") in
+              [f for f in walk_log_dir(run)] and any(_under(os.path.join(run, "json_validation", "debug.log"), d)
+                                                    for d in profs["json_validation"]["log_dirs"]), text(r))
+        r, s = call26("sowa_overview", {})
+        check("unattributed log in any root", os.path.join(inst, "sowa-config", "sowa-config.log") in text(r),
+              text(r))
+        check("root kinds", guess_root_kind("/sowalogs") == "logs"
+              and guess_root_kind("/sowarun") == "run" and guess_root_kind("/sowacfg") == "cfg"
+              and guess_root_kind("/sowa") == "sowa", "")
         r, s = call26("search_logs", {"profile": "ghost", "pattern": "ghost failure"})
         check("guessed profile search", "1 match" in text(r), text(r))
         doc = parse_yaml("s:\n  p:\n  !include: a.yml\n  - id: b\n  q:\n  !include: c.yml\n  m: 1\n")
@@ -2992,6 +3053,8 @@ def build_parser():
     p.add_argument("--install-root", default=env("SOWA_INSTALL_ROOT", "/usr/local/sowa"))
     p.add_argument("--extra-root", action="append", default=_split_paths(env("SOWA_MCP_EXTRA_ROOTS")),
                    help="additional readable directory searched for profiles (repeatable)")
+    p.add_argument("--no-auto-roots", action="store_true",
+                   help="do not add %s automatically" % ", ".join(AUTO_ROOT_GLOBS))
     p.add_argument("--max-depth", type=int, default=int(env("SOWA_MCP_MAX_DEPTH", "16")),
                    help="max directory depth when indexing roots")
     p.add_argument("--max-index-files", type=int, default=300000,
