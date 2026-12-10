@@ -2604,12 +2604,37 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        log("%s: connection error: %s" % (client_address[0], sys.exc_info()[1]))
+
+
+def make_tls_context(cert_file, key_file):
+    import ssl
+    proto = getattr(ssl, "PROTOCOL_TLS_SERVER", None) or ssl.PROTOCOL_SSLv23
+    ctx = ssl.SSLContext(proto)
+    if hasattr(ctx, "minimum_version"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # novermin (3.7+, guarded)
+    else:
+        for opt in ("OP_NO_SSLv2", "OP_NO_SSLv3", "OP_NO_TLSv1", "OP_NO_TLSv1_1"):
+            ctx.options |= getattr(ssl, opt, 0)
+    ctx.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
+    ctx.load_cert_chain(cert_file, key_file)
+    return ctx
+
 
 def make_handler(path, token, allowed_origins):
     class Handler(BaseHTTPRequestHandler):
         server_version = "%s/%s" % (SERVER_NAME, SERVER_VERSION)
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        timeout = 60
+
+        def setup(self):
+            # TLS handshake runs here, in the worker thread, so a slow client cannot block accept().
+            self.request.settimeout(self.timeout)
+            if hasattr(self.request, "do_handshake"):
+                self.request.do_handshake()
+            BaseHTTPRequestHandler.setup(self)
 
         def log_message(self, fmt, *a):
             log("%s %s" % (self.address_string(), fmt % a))
@@ -2684,13 +2709,18 @@ def make_handler(path, token, allowed_origins):
     return Handler
 
 
-def run_http(host, port, path, token, allowed_origins):
+def run_http(host, port, path, token, allowed_origins, tls_cert=None, tls_key=None):
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         log("WARNING: listening on %s without --token / SOWA_MCP_TOKEN; logs become readable "
             "by anyone who can reach this port" % host)
     httpd = ThreadingHTTPServer((host, port), make_handler(path, token, allowed_origins))
-    log("%s %s on http://%s:%d%s, roots: %s" % (
-        SERVER_NAME, SERVER_VERSION, host, port, path, ", ".join(CONFIG.roots)))
+    scheme = "http"
+    if tls_cert:
+        ctx = make_tls_context(tls_cert, tls_key or tls_cert)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
+        scheme = "https"
+    log("%s %s on %s://%s:%d%s, roots: %s" % (
+        SERVER_NAME, SERVER_VERSION, scheme, host, port, path, ", ".join(CONFIG.roots)))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -3039,6 +3069,10 @@ def build_parser():
     p.add_argument("--path", default=env("SOWA_MCP_PATH", "/mcp"), help="HTTP endpoint path")
     p.add_argument("--token", default=env("SOWA_MCP_TOKEN"),
                    help="require 'Authorization: Bearer <token>' (env SOWA_MCP_TOKEN)")
+    p.add_argument("--tls-cert", default=env("SOWA_MCP_TLS_CERT"),
+                   help="serve HTTPS with this PEM certificate (chain); env SOWA_MCP_TLS_CERT")
+    p.add_argument("--tls-key", default=env("SOWA_MCP_TLS_KEY"),
+                   help="PEM private key for --tls-cert (if not inside the cert file); env SOWA_MCP_TLS_KEY")
     p.add_argument("--allow-origin", action="append", default=[],
                    help="allowed browser Origin (repeatable); requests with other Origin get 403")
     p.add_argument("--cfg-root", action="append", default=_split_paths(env("SOWA_CFG_ROOTS")),
@@ -3078,7 +3112,10 @@ def main(argv=None):
         return self_test()
     CONFIG = Config(args)
     if args.http:
-        run_http(args.host, args.port, args.path, args.token, set(args.allow_origin))
+        if args.tls_key and not args.tls_cert:
+            build_parser().error("--tls-key requires --tls-cert")
+        run_http(args.host, args.port, args.path, args.token, set(args.allow_origin),
+                 args.tls_cert, args.tls_key)
     else:
         run_stdio()
     return 0

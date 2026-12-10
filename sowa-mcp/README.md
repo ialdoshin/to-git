@@ -27,6 +27,19 @@ python3 sowa_mcp.py --http --token <токен>
 { "mcpServers": { "sowa": { "command": "ssh", "args": ["-T", "user@sowa-host", "python3", "/path/sowa_mcp.py"] } } }
 ```
 
+Доступ для других по HTTPS:
+
+```bash
+python3 sowa_mcp.py --http --host 0.0.0.0 --port 8765 --tls-cert cert.pem --tls-key key.pem --token <токен>
+```
+
+Адрес для клиента: `https://<хост>:8765/mcp`, заголовок `Authorization: Bearer <токен>`. Сертификат лучше выпустить в корпоративном УЦ на имя хоста. Самоподписанный создаётся так, но клиентам придётся ему доверять (для Cursor — `NODE_EXTRA_CA_CERTS=/путь/cert.pem`):
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem \
+  -subj "/CN=<хост>" -addext "subjectAltName=DNS:<хост>,IP:<ip>"
+```
+
 Остальные параметры описаны в разделе [Параметры](#параметры).
 
 ## Инструменты
@@ -105,6 +118,7 @@ python3 sowa_mcp.py --http --token <токен>
 | `--http` | | stdio |
 | `--host`, `--port`, `--path` | `SOWA_MCP_HOST`, `SOWA_MCP_PORT`, `SOWA_MCP_PATH` | `127.0.0.1`, `8765`, `/mcp` |
 | `--token` | `SOWA_MCP_TOKEN` | нет |
+| `--tls-cert`, `--tls-key` | `SOWA_MCP_TLS_CERT`, `SOWA_MCP_TLS_KEY` | без TLS (http) |
 | `--allow-origin` (можно несколько) | | запросы с заголовком `Origin` отклоняются (403), без него — принимаются |
 | `--cfg-root` (можно несколько) | `SOWA_CFG_ROOTS` (через `:`) | домашний каталог `sowacfg`, `/sowacfg` |
 | `--logs-root` (можно несколько) | `SOWA_LOGS_ROOTS` (через `:`) | `/sowalogs` |
