@@ -465,3 +465,7 @@ SSE keep-alive не отменяет абсолютный timeout прокси.
 - [V2 — GET /mcp разрешён, таймауты и SSE resume](V2.md)
 - [2026 — MCP 2026-07-28 без сессии и initialize](2026/README.md)
 
+## Смежные материалы
+
+- [Авторизация в MCP: как работает и какие есть механизмы](MCP-AUTHORIZATION.md)
+

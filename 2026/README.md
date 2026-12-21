@@ -14,6 +14,7 @@
 - [input_required: все варианты сообщений](04-input-required.md)
 - [Все методы и что можно разрешить позже](05-metody.md)
 - [Заголовки запроса и ответа](07-zagolovki.md)
+- [Авторизация в MCP: механизмы и поток OAuth](../MCP-AUTHORIZATION.md)
 - [Общая схема SOWA на discover и tools/call](08-sowa-schema.md)
 - [Схема SOWA v2: только общие поля, мягкая проверка](schema_v2/README.md)
 - [Схема SOWA v3: security-режим, явные границы у каждого поля](schema_v3/README.md)
